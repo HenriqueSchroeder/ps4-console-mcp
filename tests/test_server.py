@@ -11,6 +11,9 @@ async def test_tools_and_their_hints():
     reading = {name for name, hints in tools.items() if hints.read_only_hint}
     assert reading == {
         "status",
+        "wait_console",
+        "crash_report",
+        "list_apps",
         "screenshot",
         "wait_screen",
         "klog",
@@ -29,6 +32,7 @@ async def test_tools_and_their_hints():
 
 async def test_prompts():
     assert {prompt.name for prompt in await server.mcp.list_prompts()} == {
+        "diagnose",
         "install_pkg",
         "test_app",
     }
@@ -61,9 +65,10 @@ async def test_status_tells_what_to_do(daemon, monkeypatch):
         return False
 
     monkeypatch.setattr(server, "port_open", closed)
+    monkeypatch.setattr(server, "port_refused", closed)
     async with running(daemon):
         result = await server.status()
-    assert result["paired"] and not result["remote_play"]
+    assert result["paired"] and result["console"] == "unreachable"
     (hint,) = result["hints"]
     assert all(word in hint for word in ("`wake`", "address`", "turn it on"))
 

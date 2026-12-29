@@ -38,6 +38,31 @@ def _search(lines: list[Line], grep: str) -> list[Line]:
     return picked
 
 
+CRASH = "A user thread receives a fatal signal"
+CRASH_SPAN = 400  # lines after the first where the rest of a report may be, mixed with others
+CRASH_DETAIL = regex.compile(r"^(?:<\d+>)?\s*#\s?(.*)")
+CRASH_TITLE = regex.compile(r"titleId=\{(\w+)\}")
+CRASH_REASON = regex.compile(r"App Crash : PID=(\w+), reason=(\w+)")
+MAX_DETAILS = 80
+
+
+def find_crashes(lines: list[Line]) -> list[dict]:
+    """What the kernel printed about each crash: exception, registers, backtrace, modules."""
+    starts = [index for index, line in enumerate(lines) if CRASH in line.text]
+    crashes = []
+    for index, following in zip(starts, [*starts, len(lines)][1:], strict=True):
+        crash = {"line": lines[index].seq, "title_id": None, "reason": None, "details": []}
+        for line in lines[index + 1 : min(following, index + CRASH_SPAN)]:
+            if (match := CRASH_DETAIL.match(line.text)) and len(crash["details"]) < MAX_DETAILS:
+                crash["details"].append(match[1])
+            if match := CRASH_REASON.search(line.text):
+                crash["reason"] = crash["reason"] or match[2]
+            if match := CRASH_TITLE.search(line.text):
+                crash["title_id"] = crash["title_id"] or match[1]
+        crashes.append(crash)
+    return crashes
+
+
 class KlogBuffer:
     def __init__(self, capacity: int = CAPACITY):
         self.lines: collections.deque[Line] = collections.deque(maxlen=capacity)

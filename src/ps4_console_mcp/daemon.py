@@ -18,7 +18,7 @@ import regex
 
 from . import __version__, config
 from .console import STILL_BELOW, Console
-from .klog import KlogBuffer, KlogReader
+from .klog import KlogBuffer, KlogReader, find_crashes
 from .protocol import MAX_REQUEST
 from .screen import check_region, difference
 from .steps import parse_steps
@@ -29,6 +29,7 @@ IDLE_DEFAULT = 120.0
 EXIT_AFTER_DEFAULT = 6 * 3600.0
 MAX_GREP = 200
 CHANGE_FROM = 5.0  # % of the screen
+MAX_CRASHES = 5
 MAX_KLOG_LINES = 2000
 # Lets the goodbye packets leave before the process does.
 TEARDOWN_GRACE = 0.5
@@ -88,6 +89,7 @@ class Daemon:
             "rest_mode": self._rest_mode,
             "klog": self._klog,
             "klog_mark": self._klog_mark,
+            "crashes": self._crashes,
             "klog_wait": self._klog_wait,
             "stop": self._stop,
         }
@@ -191,6 +193,15 @@ class Daemon:
         max_lines = int(_number(request, "max_lines", 200, 1, MAX_KLOG_LINES))
         lines = self.klog.since(since, _pattern(request, "grep"), max_lines)
         return {"connected": self.klog_reader.connected, **lines}
+
+    async def _crashes(self, request: dict) -> dict:
+        since = int(_number(request, "since", 0, 0, 2**53))
+        lines = [line for line in self.klog.lines if line.seq >= since]
+        return {
+            "connected": self.klog_reader.connected,
+            "crashes": find_crashes(lines)[-MAX_CRASHES:],
+            "next": self.klog.next_seq,
+        }
 
     async def _klog_mark(self, _request: dict) -> dict:
         return {"next": self.klog.next_seq}

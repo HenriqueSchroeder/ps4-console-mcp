@@ -13,6 +13,8 @@ MAX_TAIL_BYTES = 4 * 1024 * 1024
 MAX_LINES = 5000
 MAX_ENTRIES = 500
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.pkg")
+APP_DIRS = ("/user/app", "/mnt/ext0/user/app")
+TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 PKG_MAGIC = b"\x7fCNT"
 
 
@@ -84,6 +86,22 @@ def list_files(host: str, path: str, port: int = PORT) -> list[str]:
     if len(lines) > MAX_ENTRIES:
         lines = [*lines[:MAX_ENTRIES], f"... {len(lines) - MAX_ENTRIES} more"]
     return lines
+
+
+def list_apps(host: str, port: int = PORT) -> list[str]:
+    """Title ids only. The folders are outside /data, so the paths are fixed here."""
+    found: set[str] = set()
+    with _Connection(host, port) as ftp:
+        for folder in APP_DIRS:
+            lines: list[str] = []
+            try:
+                ftp.cwd(folder)
+                ftp.retrlines("LIST", lines.append)
+            except ftplib.error_perm:
+                continue  # no external disk
+            names = (line.split()[-1] for line in lines if line.split())
+            found.update(name for name in names if TITLE_ID.fullmatch(name))
+    return sorted(found)
 
 
 def check_pkg(path: str) -> Path:
