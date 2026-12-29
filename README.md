@@ -78,7 +78,7 @@ without GoldHEN: reports are welcome.
 | `press` | Buttons, combos, holds and sticks; returns the new screen and how much changed |
 | `wait_screen` | Waits for the screen to change or to settle |
 | `release` | Ends the session and gives the console back to your controller |
-| `rest_mode` | Puts the console in rest mode |
+| `rest_mode`, `wake` | Puts the console in rest mode, and wakes it |
 | `klog`, `klog_mark`, `klog_wait` | Kernel log: read it, mark a point, wait for a line |
 | `list_files`, `read_file` | Files under `/data`, like an app's log |
 | `push_pkg` | Uploads a pkg to `/data/pkg` |
@@ -96,6 +96,8 @@ Two prompts chain them: `install_pkg` and `test_app`.
 ```sh
 ps4-console-mcp doctor         # what is reachable and what is not
 ps4-console-mcp shot tv.jpg    # save a screenshot
+ps4-console-mcp address        # find the console when its address changed
+ps4-console-mcp wake           # wake it from rest mode
 ps4-console-mcp stop           # stop the background daemon
 uv tool upgrade ps4-console-mcp
 ```
@@ -104,7 +106,10 @@ uv tool upgrade ps4-console-mcp
 
 - **Your controller disconnects from its profile while the agent plays.** That is how Remote Play
   works. The session ends when the agent calls `release`, or after 2 minutes idle.
-- **It cannot wake or turn on the console**, only put it to rest.
+- **On and off means rest mode.** `rest_mode` puts the console to sleep and `wake` brings it back,
+  if *Stay Connected to the Internet* and *Enable Turning On PS4 from Network* are on in *Settings →
+  Power Save Settings → Set Features Available in Rest Mode*. A console that is fully off can only be
+  turned on by hand. `wake` has not been confirmed on a real console yet.
 - **The agent can press anything you can**, including *Delete* and *Buy*. The server tells it to
   ask first, but that is an instruction, not a lock: keep your client's approval on for `press`,
   `rest_mode` and `push_pkg` until you trust it.

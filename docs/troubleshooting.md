@@ -10,7 +10,8 @@ Start with `ps4-console-mcp doctor`.
 | `the account id does not match a user on the console` | The user is signed in to PSN: pass its own id with `--account-id`. |
 | `another Remote Play client is connected` | The console takes one at a time. Close the other one; after a session ends it takes about 10 s to accept a new one. |
 | `this PS4 user has a login passcode` | Remove the passcode, or pair with another user. |
-| `no Remote Play on <address>` | The console is off or resting, its address changed, or Remote Play is disabled. |
+| `no Remote Play on <address>` | The console is off or resting, its address changed, or Remote Play is disabled. `ps4-console-mcp address` finds it at a new address; `wake` wakes it. |
+| `the console did not sign the user in` | Offline accounts: load GoldHEN (it is lost when the console restarts). PSN accounts: sign in on the console. |
 | `no FTP on <address>:2121` | Load GoldHEN and enable its FTP server. |
 | `the console went silent` | It crashed, turned off or left the network. The next call opens a new session once it is back. |
 | klog is empty | Enable klog in GoldHEN. For `printf` output of apps, also enable its TTY redirect. |

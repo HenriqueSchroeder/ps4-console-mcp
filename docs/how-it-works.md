@@ -26,11 +26,12 @@ dependencies other than `cryptography` and `av` (FFmpeg).
 | `session` | Control channel over TCP; ties everything together |
 | `stream`, `takion`, `messages` | UDP stream: handshake, packets, protobuf messages |
 | `crypto`, `keys` | Ciphers and key tables |
+| `power` | Wake-up, and telling rest from on (UDP 987) |
 | `video` | Joins the pieces of each frame and decodes them |
 
 Compared with pyremoteplay 0.7.6, it retries lost handshake packets, handles control messages
 split or joined by TCP, waits for the confirmation of rest mode, does not depend on network
-discovery, and installs without a compiler. It leaves out audio, PS5, wake-up and forward error
+discovery, and installs without a compiler. It leaves out audio, PS5 and forward error
 correction: after a lost frame it asks the console for a clean one.
 
 ## Tests
