@@ -19,19 +19,25 @@ Desktop, Cursor and any other MCP client.
 
 ## Install
 
-**1. Pair with the PS4** (once). On the console, open *Settings → Remote Play Connection
+**1. Install it.**
+
+```sh
+uv tool install git+https://github.com/HenriqueSchroeder/ps4-console-mcp
+```
+
+**2. Pair with the PS4** (once). On the console, open *Settings → Remote Play Connection
 Settings*, enable Remote Play, choose *Add Device* and leave the PIN on the screen. Then:
 
 ```sh
-uvx --from git+https://github.com/HenriqueSchroeder/ps4-console-mcp ps4-console-mcp setup
+ps4-console-mcp setup
 ```
 
 It asks for the console's address and the PIN, and saves a screenshot to prove it works.
 
-**2. Add it to your agent.** In Claude Code:
+**3. Add it to your agent.** In Claude Code:
 
 ```sh
-claude mcp add ps4 -- uvx --from git+https://github.com/HenriqueSchroeder/ps4-console-mcp ps4-console-mcp mcp
+claude mcp add ps4 -- ps4-console-mcp mcp
 ```
 
 <details>
@@ -41,18 +47,17 @@ claude mcp add ps4 -- uvx --from git+https://github.com/HenriqueSchroeder/ps4-co
 {
   "mcpServers": {
     "ps4": {
-      "command": "uvx",
-      "args": [
-        "--from", "git+https://github.com/HenriqueSchroeder/ps4-console-mcp",
-        "ps4-console-mcp", "mcp"
-      ]
+      "command": "ps4-console-mcp",
+      "args": ["mcp"]
     }
   }
 }
 ```
+
+If the client does not find the command, give its full path: `which ps4-console-mcp`.
 </details>
 
-**3. Ask for something.**
+**4. Ask for something.**
 
 > Open the settings on my PS4 and tell me the firmware version.
 
@@ -92,6 +97,7 @@ Two prompts chain them: `install_pkg` and `test_app`.
 ps4-console-mcp doctor         # what is reachable and what is not
 ps4-console-mcp shot tv.jpg    # save a screenshot
 ps4-console-mcp stop           # stop the background daemon
+uv tool upgrade ps4-console-mcp
 ```
 
 ## Good to know
