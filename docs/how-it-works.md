@@ -13,7 +13,8 @@ agent ──stdio── ps4-console-mcp mcp ──unix socket── daemon ─�
   gives up on a call, its queued input is dropped instead of being pressed later.
 - **Nothing listens on the network.** The socket is only accessible to your user.
 - **Limits on purpose.** `push_pkg` sends only real pkg files, only to `/data/pkg`; reading is
-  restricted to `/data`, because the rest of the disk holds accounts and licenses.
+  restricted to `/data`, because the rest of the disk holds accounts and licenses. `list_apps` looks
+  outside it, in fixed folders, and returns only title ids.
 
 ## The Remote Play client
 

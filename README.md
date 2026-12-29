@@ -73,7 +73,8 @@ welcome.
 
 | Tool | What it does |
 |---|---|
-| `status` | What works right now, and what to do about what does not |
+| `status` | On, resting or unreachable; jailbreak active or not; which tools work now, and what to do about the rest |
+| `wait_console` | Waits until it is on, resting, or the jailbreak is loaded |
 | `screenshot` | The screen, or a region of it enlarged to read small text |
 | `press` | Buttons, combos, holds and sticks; returns the new screen and how much changed |
 | `wait_screen` | Waits for the screen to change or to settle |
@@ -81,15 +82,28 @@ welcome.
 | `rest_mode`, `wake` | Puts the console in rest mode, and wakes it |
 | `klog`, `klog_mark`, `klog_wait` | Kernel log: read it, mark a point, wait for a line |
 | `list_files`, `read_file` | Files under `/data`, like an app's log |
+| `crash_report` | The last crashes: app, reason, registers and backtrace |
+| `list_apps` | Title ids of what is installed |
 | `push_pkg` | Uploads a pkg to `/data/pkg` |
 
-Two prompts chain them: `install_pkg` and `test_app`.
+Three prompts chain them: `diagnose`, `install_pkg` and `test_app`.
 
 `press` takes a list of steps:
 
 ```text
 "CROSS"   "DOWN*3"   "L1+R1"   "wait2"   "hold:PS:1.5"   "stick:left:0:-1:0.5"
 ```
+
+### With and without the jailbreak
+
+| | GoldHEN not loaded | GoldHEN loaded |
+|---|---|---|
+| Screen, buttons, `rest_mode`, `wake` | yes | yes |
+| Opening homebrew | no | yes |
+| `klog*`, `crash_report` | no | yes, with klog on |
+| `list_files`, `read_file`, `list_apps`, `push_pkg` | no | yes, with FTP on |
+
+The agent reads this from `status`, and can wait for you to load it with `wait_console`.
 
 ## Commands
 
@@ -108,8 +122,10 @@ uv tool upgrade ps4-console-mcp
   works. The session ends when the agent calls `release`, or after 2 minutes idle.
 - **On and off means rest mode.** `rest_mode` puts the console to sleep and `wake` brings it back,
   if *Stay Connected to the Internet* and *Enable Turning On PS4 from Network* are on in *Settings →
-  Power Save Settings → Set Features Available in Rest Mode*. A console that is fully off can only be
-  turned on by hand. `wake` has not been confirmed on a real console yet.
+  Power Save Settings → Set Features Available in Rest Mode*. Waking takes about 25 s. A console
+  that is fully off can only be turned on by hand. Staying connected also lets the console download
+  updates: to keep a firmware, first turn off *System Software Update Files* in *Settings → System →
+  Automatic Downloads*.
 - **The agent can press anything you can**, including *Delete* and *Buy*. The server tells it to
   ask first, but that is an instruction, not a lock: keep your client's approval on for `press`,
   `rest_mode` and `push_pkg` until you trust it.
