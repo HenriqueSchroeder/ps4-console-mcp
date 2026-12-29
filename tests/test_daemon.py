@@ -208,9 +208,23 @@ async def test_dead_socket_is_replaced(daemon):
 
 async def test_outdated_daemon_makes_room_for_the_new_one(daemon):
     async with running(daemon) as sock:
-        response = await raw(sock, b'{"cmd":"status","version":"0.0.0"}\n')
+        response = await raw(sock, b'{"cmd":"status","version":"999.0"}\n')
         assert response["outdated"] is True
         await until(lambda: not sock.exists())
+
+
+async def test_daemon_stays_for_older_and_odd_callers(daemon):
+    async with running(daemon) as sock:
+        for version in (b'"0.0.1"', b'"x"', b"null", b"[]"):
+            assert (await raw(sock, b'{"cmd":"status","version":' + version + b"}\n"))["ok"]
+
+
+async def test_busy_daemon_finishes_before_giving_way(daemon, console):
+    async with running(daemon) as sock:
+        working = asyncio.create_task(call("do", steps=["UP", "wait0.4"]))
+        await until(lambda: console.pressed)
+        assert (await raw(sock, b'{"cmd":"status","version":"999.0"}\n'))["ok"]
+        assert (await working)["ok"]
 
 
 async def test_klog_is_served_and_waited_for(daemon):

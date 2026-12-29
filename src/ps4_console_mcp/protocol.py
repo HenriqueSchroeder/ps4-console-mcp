@@ -43,26 +43,42 @@ def _start_with_systemd(command: list[str]) -> bool:
     """Its own unit, so that the terminal closing (or being killed) does not take it along."""
     if not shutil.which("systemd-run"):
         return False
+    command = ["systemd-run", *_unit_options(), "--", *command]
+    try:
+        for _ in range(20):
+            if (
+                subprocess.run(command, check=False, capture_output=True, timeout=10).returncode
+                == 0
+            ):
+                return True
+            # A previous daemon may still be leaving, and its unit with it.
+            state = subprocess.run(
+                ["systemctl", "--user", "show", "-p", "LoadState", "--value", UNIT],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            if state.stdout.strip() != b"loaded":
+                return False
+            time.sleep(0.25)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return True  # loaded all along: another client started it first
+
+
+def _unit_options() -> list[str]:
+    options = ["--user", f"--unit={UNIT}", "--collect", "--quiet", "-p", "MemoryMax=1G"]
     environment = [
         f"--setenv={key}={value}"
         for key, value in os.environ.items()
         if key.startswith(("PS4_", "XDG_")) and "\n" not in value
     ]
-    options = ["--user", f"--unit={UNIT}", "--collect", "--quiet", "-p", "MemoryMax=1G"]
-    try:
-        done = subprocess.run(
-            ["systemd-run", *options, *environment, "--", *command],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return done.returncode == 0
+    return [*options, *environment]
 
 
 def start_daemon() -> None:
-    command = [sys.executable, "-m", "ps4_console_mcp.cli", "daemon"]
+    # -P: never import from the current directory, which belongs to whatever project is open.
+    command = [sys.executable, "-P", "-m", "ps4_console_mcp.cli", "daemon"]
     if _start_with_systemd(command):
         return
     log = config.log_path()
@@ -70,6 +86,7 @@ def start_daemon() -> None:
     with open(log, "w") as output:
         subprocess.Popen(
             command,
+            cwd="/",
             start_new_session=True,
             stdin=subprocess.DEVNULL,
             stdout=output,

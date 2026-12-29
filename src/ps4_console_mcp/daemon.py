@@ -11,9 +11,10 @@ import base64
 import json
 import logging
 import os
-import re
 import signal
 import time
+
+import regex
 
 from . import __version__, config
 from .console import Console
@@ -50,10 +51,15 @@ def _pattern(request: dict, name: str, required: bool = False) -> str | None:
     if not isinstance(text, str) or not 0 < len(text) <= MAX_GREP:
         raise ValueError(f"{name} must be a regex of 1 to {MAX_GREP} chars")
     try:
-        re.compile(text)
-    except re.error as error:
+        regex.compile(text)
+    except regex.error as error:
         raise ValueError(f"bad {name} regex: {error}") from None
     return text
+
+
+def _version(text: object) -> tuple[int, ...]:
+    parts = str(text).split(".")
+    return tuple(map(int, parts)) if all(part.isdecimal() for part in parts) else ()
 
 
 class Daemon:
@@ -198,6 +204,7 @@ class Daemon:
                     "connected": self.klog_reader.connected,
                     **found,
                 }
+            since = max(since, found["next"])
             await asyncio.sleep(0.1)
 
     async def _stop(self, _request: dict) -> dict:
@@ -221,6 +228,13 @@ class Daemon:
                 log.info("nobody called for %.0f s, leaving", self.exit_after)
                 self.stopping.set()
 
+    def _should_give_way(self, request: object) -> bool:
+        """After an upgrade, let the caller start the new code. Never to an older caller, or two
+        agents on different versions would keep stopping each other."""
+        if not isinstance(request, dict) or self.lock.locked():
+            return False
+        return _version(request.get("version")) > _version(__version__)
+
     async def _while_connected(self, request, reader: asyncio.StreamReader) -> dict | None:
         """Run the command, but cancel it if the caller goes away (timeout, Esc in the client):
         a queued request must not press buttons later on a screen nobody is looking at."""
@@ -241,8 +255,7 @@ class Daemon:
     async def _on_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             request = json.loads(await reader.readline())
-            if isinstance(request, dict) and request.get("version", __version__) != __version__:
-                # An upgrade: let the caller start the new code.
+            if self._should_give_way(request):
                 response = {"ok": False, "outdated": True, "stopping": True}
             else:
                 response = await self._while_connected(request, reader)

@@ -14,8 +14,6 @@ from .daemon import EXIT_AFTER_DEFAULT, IDLE_DEFAULT, Daemon
 from .remoteplay.errors import RemotePlayError
 from .remoteplay.register import LOCAL_ACCOUNT_ID, Registration, check_account_id, register
 
-SOURCE = "git+https://github.com/HenriqueSchroeder/ps4-console-mcp"
-
 
 def _say(ok: bool, text: str) -> None:
     print(("  ok    " if ok else "  FAIL  ") + text)
@@ -56,9 +54,7 @@ async def cmd_setup(args) -> None:
     await _stop_daemon()
     await _save_screen(Path("ps4-screen.jpg"))
     await _daemon({"cmd": "release"})
-    print(
-        f"\nAdd it to Claude Code:\n\n  claude mcp add ps4 -- uvx --from {SOURCE} {config.NAME} mcp"
-    )
+    print(f"\nAdd it to Claude Code:\n\n  claude mcp add ps4 -- {config.NAME} mcp")
 
 
 async def cmd_doctor(_args) -> None:
