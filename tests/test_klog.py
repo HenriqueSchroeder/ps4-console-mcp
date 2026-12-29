@@ -1,5 +1,8 @@
 import asyncio
 import socket
+import time
+
+import pytest
 
 from ps4_console_mcp import klog as klog_mod
 from ps4_console_mcp.klog import MAX_LINE, KlogBuffer, KlogReader
@@ -14,6 +17,16 @@ def test_since_filters_and_reports_gaps():
     assert out["gap"] is True and out["next"] == 5
     assert buf.since(3, "^a", 10)["lines"] == ["3 a3", "4 a4"]
     assert buf.since(5, None, 10) == {"lines": [], "next": 5, "gap": False, "truncated": False}
+
+
+def test_a_runaway_regex_is_cut(monkeypatch):
+    monkeypatch.setattr(klog_mod, "GREP_BUDGET", 0.2)
+    buf = KlogBuffer()
+    buf.add("a" * 40 + "!")
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="too slow"):
+        buf.since(0, "(a|a)+$", 10)
+    assert time.monotonic() - started < 2
 
 
 def test_an_empty_buffer_has_no_gap():

@@ -3,16 +3,18 @@
 import asyncio
 import collections
 import logging
-import re
 import socket
 import time
 from dataclasses import dataclass
+
+import regex
 
 log = logging.getLogger(__name__)
 
 PORT = 3232
 CAPACITY = 20000
 MAX_LINE = 4096
+GREP_BUDGET = 1.0  # seconds for one search; a careless regex must not freeze the daemon
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,20 @@ class Line:
     seq: int
     at: float
     text: str
+
+
+def _search(lines: list[Line], grep: str) -> list[Line]:
+    pattern = regex.compile(grep)
+    deadline = time.monotonic() + GREP_BUDGET
+    picked = []
+    try:
+        for line in lines:
+            remaining = max(deadline - time.monotonic(), 0.001)
+            if pattern.search(line.text, timeout=remaining):
+                picked.append(line)
+    except TimeoutError:
+        raise ValueError("this regex is too slow: simplify it") from None
+    return picked
 
 
 class KlogBuffer:
@@ -32,13 +48,10 @@ class KlogBuffer:
         self.next_seq += 1
 
     def since(self, seq: int, grep: str | None, max_lines: int) -> dict:
-        pattern = re.compile(grep) if grep else None
         oldest = self.lines[0].seq if self.lines else self.next_seq
-        picked = [
-            line
-            for line in self.lines
-            if line.seq >= seq and (pattern is None or pattern.search(line.text))
-        ]
+        picked = [line for line in self.lines if line.seq >= seq]
+        if grep:
+            picked = _search(picked, grep)
         truncated = len(picked) > max_lines
         picked = picked[-max_lines:]
         return {
