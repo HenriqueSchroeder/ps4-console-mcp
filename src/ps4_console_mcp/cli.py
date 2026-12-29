@@ -54,7 +54,7 @@ async def cmd_setup(args) -> None:
     await _stop_daemon()
     await _save_screen(Path("ps4-screen.jpg"))
     await _daemon({"cmd": "release"})
-    print(f"\nAdd it to Claude Code:\n\n  claude mcp add ps4 -- {config.NAME} mcp")
+    print(f"\nAdd it to Claude Code:\n\n  claude mcp add --scope user ps4 -- {config.NAME} mcp")
 
 
 async def cmd_doctor(_args) -> None:

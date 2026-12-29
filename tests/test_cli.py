@@ -38,7 +38,7 @@ async def test_setup_pairs_and_shows_the_screen(console, monkeypatch, capsys):
     assert config.load_host() == "127.0.0.1"
     assert config.registration_path().stat().st_mode & 0o777 == 0o600
     out = capsys.readouterr().out
-    assert "claude mcp add ps4" in out
+    assert "claude mcp add --scope user ps4 -- ps4-console-mcp mcp" in out
     assert KEYS.rp_key not in out and KEYS.regist_key not in out
 
 
