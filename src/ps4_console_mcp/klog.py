@@ -103,7 +103,14 @@ class KlogReader:
         self.host, self.port, self.retry = host, port, retry
         self.buffer = buffer
         self.connected = False
+        self._writer: asyncio.StreamWriter | None = None
         self.tried = asyncio.Event()  # until then, not connected means nothing
+
+    def drop(self) -> None:
+        """A console that falls asleep closes nothing: the connection would look alive."""
+        self.connected = False
+        if self._writer:
+            self._writer.transport.abort()
 
     async def run(self, stopping: asyncio.Event) -> None:
         while not stopping.is_set():
@@ -116,6 +123,7 @@ class KlogReader:
                 await _wait(stopping, self.retry)
                 continue
             enable_keepalive(writer.get_extra_info("socket"))
+            self._writer = writer
             self.connected = True
             self.tried.set()
             log.info("klog connected")
@@ -136,6 +144,7 @@ class KlogReader:
                 log.warning("klog read error: %s", error)
             finally:
                 self.connected = False
+                self._writer = None
                 writer.close()
                 log.info("klog disconnected")
             await _wait(stopping, self.retry)
