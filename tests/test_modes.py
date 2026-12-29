@@ -4,6 +4,8 @@ import pytest
 from conftest import CLOSED_PORT, running
 
 from ps4_console_mcp import ftp, klog, server
+from ps4_console_mcp.console import Console
+from ps4_console_mcp.daemon import Daemon
 
 REPORT = """\
 <118>[app] about to fail
@@ -124,3 +126,21 @@ def test_list_apps_gives_only_title_ids(ftp_console):
     assert ftp.list_apps("127.0.0.1", port) == ["TEST00001", "TEST00002"]
     with pytest.raises(ftp.FtpError):
         ftp.list_apps("127.0.0.1", CLOSED_PORT)
+
+
+async def test_the_first_status_already_knows_about_klog(paired):
+    async def slow_console(_reader, writer):
+        await asyncio.sleep(1)
+        writer.close()
+
+    listener = await asyncio.start_server(slow_console, "127.0.0.1", 0)
+    port = listener.sockets[0].getsockname()[1]
+    fresh = Daemon(Console("127.0.0.1"), klog_port=port)
+    asking = asyncio.create_task(fresh.handle({"cmd": "status"}))
+    await asyncio.sleep(0.05)
+    assert not asking.done()
+    reading = asyncio.create_task(fresh.klog_reader.run(fresh.stopping))
+    assert (await asking)["klog_connected"] is True
+    fresh.stopping.set()
+    await reading
+    listener.close()

@@ -103,6 +103,7 @@ class KlogReader:
         self.host, self.port, self.retry = host, port, retry
         self.buffer = buffer
         self.connected = False
+        self.tried = asyncio.Event()  # until then, not connected means nothing
 
     async def run(self, stopping: asyncio.Event) -> None:
         while not stopping.is_set():
@@ -111,10 +112,12 @@ class KlogReader:
                     asyncio.open_connection(self.host, self.port, limit=MAX_LINE * 4), 3
                 )
             except (TimeoutError, OSError):
+                self.tried.set()
                 await _wait(stopping, self.retry)
                 continue
             enable_keepalive(writer.get_extra_info("socket"))
             self.connected = True
+            self.tried.set()
             log.info("klog connected")
             try:
                 while not stopping.is_set():

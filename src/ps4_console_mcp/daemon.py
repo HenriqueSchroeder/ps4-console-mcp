@@ -8,6 +8,7 @@ profile away from the real controller, which then disconnects.
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -182,6 +183,9 @@ class Daemon:
     # Commands that do not touch the session
 
     async def _status(self, _request: dict) -> dict:
+        # A daemon that has just started does not know about klog yet.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.klog_reader.tried.wait(), 4)
         return {
             "session": "open" if self.console.ready else "closed",
             "klog_connected": self.klog_reader.connected,
