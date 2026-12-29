@@ -3,6 +3,7 @@ import socket
 import time
 
 import pytest
+from conftest import until
 
 from ps4_console_mcp import klog as klog_mod
 from ps4_console_mcp.klog import MAX_LINE, KlogBuffer, KlogReader
@@ -108,3 +109,22 @@ def test_keepalive_detects_a_dead_console():
     finally:
         client.close()
         server.close()
+
+
+async def test_a_console_that_fell_asleep_is_not_connected():
+    async def silent(reader, _writer):
+        await reader.read()
+
+    listener = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = listener.sockets[0].getsockname()[1]
+    reader = KlogReader("127.0.0.1", KlogBuffer(), port, retry=60)
+    stopping = asyncio.Event()
+    task = asyncio.create_task(reader.run(stopping))
+    await until(lambda: reader.connected)
+    reader.drop()
+    assert not reader.connected
+    await until(lambda: reader._writer is None)
+    reader.drop()
+    stopping.set()
+    await asyncio.wait_for(task, 2)
+    listener.close()

@@ -92,7 +92,9 @@ async def test_rest_mode_returns_only_when_asleep(daemon, console, monkeypatch, 
 
     monkeypatch.setattr(server, "port_open", port_open)
     async with running(daemon):
+        daemon.klog_reader.connected = True
         assert await server.rest_mode() == "the console is in rest mode"
+        assert not daemon.klog_reader.connected
     assert console.standby and answers == []
 
 

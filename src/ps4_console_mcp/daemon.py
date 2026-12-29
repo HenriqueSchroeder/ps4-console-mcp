@@ -91,6 +91,7 @@ class Daemon:
             "klog": self._klog,
             "klog_mark": self._klog_mark,
             "crashes": self._crashes,
+            "asleep": self._asleep,
             "klog_wait": self._klog_wait,
             "stop": self._stop,
         }
@@ -206,6 +207,10 @@ class Daemon:
             "crashes": find_crashes(lines)[-MAX_CRASHES:],
             "next": self.klog.next_seq,
         }
+
+    async def _asleep(self, _request: dict) -> dict:
+        self.klog_reader.drop()
+        return {}
 
     async def _klog_mark(self, _request: dict) -> dict:
         return {"next": self.klog.next_seq}

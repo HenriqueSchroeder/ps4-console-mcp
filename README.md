@@ -122,12 +122,13 @@ uv tool upgrade ps4-console-mcp
   works. The session ends when the agent calls `release`, or after 2 minutes idle.
 - **On and off means rest mode.** `rest_mode` puts the console to sleep and `wake` brings it back,
   if *Stay Connected to the Internet* and *Enable Turning On PS4 from Network* are on in *Settings →
-  Power Save Settings → Set Features Available in Rest Mode*. Waking takes 25 to 45 s. A console
+  Power Save Settings → Set Features Available in Rest Mode*. Waking takes 25 to 50 s. A console
   that is fully off can only be turned on by hand. Staying connected also lets the console download
   updates: to keep a firmware, first turn off *System Software Update Files* in *Settings → System →
   Automatic Downloads*.
-- **Resting can end the jailbreak.** With *Keep Application Suspended* off, in that same menu, the
-  console shuts down to rest, and GoldHEN was gone after waking. With it on, this has not been tested.
+- **To keep the jailbreak while resting**, turn on *Keep Application Suspended* in that same menu:
+  GoldHEN, FTP and klog were back after waking. With it off, the console shuts down to rest and
+  GoldHEN has to be loaded again. Tested on one console; yours may differ.
 - **The agent can press anything you can**, including *Delete* and *Buy*. The server tells it to
   ask first, but that is an instruction, not a lock: keep your client's approval on for `press`,
   `rest_mode` and `push_pkg` until you trust it.
