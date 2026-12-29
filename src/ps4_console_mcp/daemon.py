@@ -17,7 +17,7 @@ import time
 import regex
 
 from . import __version__, config
-from .console import Console
+from .console import STILL_BELOW, Console
 from .klog import KlogBuffer, KlogReader
 from .protocol import MAX_REQUEST
 from .screen import check_region, difference
@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 IDLE_DEFAULT = 120.0
 EXIT_AFTER_DEFAULT = 6 * 3600.0
 MAX_GREP = 200
+CHANGE_FROM = 5.0  # % of the screen
 MAX_KLOG_LINES = 2000
 # Lets the goodbye packets leave before the process does.
 TEARDOWN_GRACE = 0.5
@@ -131,13 +132,16 @@ class Daemon:
             try:
                 result: dict = {"steps": len(steps)}
                 shot = bool(request.get("shot"))
-                before = await self.console.thumb() if steps and shot else None
+                before, ambient = None, 0.0
+                if steps and shot:
+                    before, ambient = await self.console.ambient()
                 await self.console.run(steps, gap)
                 if shot:
                     if steps or settle:
-                        await self.console.settle(settle)
+                        await self.console.settle(settle, ambient)
                     if before is not None:
                         result["changed"] = difference(before, await self.console.thumb())
+                        result["ambient"] = ambient
                     result["jpeg"] = await self._jpeg(region)
                 return result
             finally:
@@ -145,7 +149,7 @@ class Daemon:
 
     async def _watch(self, request: dict) -> dict:
         timeout = _number(request, "timeout", 30, 1, MAX_CALL_SECONDS)
-        percent = _number(request, "percent", 5, 0.5, 100)
+        percent = _number(request, "percent", None, 0.5, 100)
         region = check_region(request.get("region"))
         until = request.get("until")
         if until not in ("change", "still"):
@@ -154,8 +158,8 @@ class Daemon:
             await self._connect()
             try:
                 if until == "still":
-                    happened = await self.console.wait_still(timeout)
-                elif happened := await self.console.wait_change(timeout, percent):
+                    happened = await self.console.wait_still(timeout, percent or STILL_BELOW)
+                elif happened := await self.console.wait_change(timeout, percent or CHANGE_FROM):
                     await self.console.settle(None)
                 return {"happened": happened, "jpeg": await self._jpeg(region)}
             finally:

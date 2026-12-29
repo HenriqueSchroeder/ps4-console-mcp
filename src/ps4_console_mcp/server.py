@@ -20,7 +20,8 @@ klog, files and push_pkg need GoldHEN.
 
 Working loop: look, move, look, confirm.
 - `press` returns the screen after the input, and how much of it changed. "changed 0%" means
-  the press had no visible effect: do not assume it worked.
+  the press had no visible effect: do not assume it worked. Animated themes and games move by
+  themselves, so there a small change proves nothing: look at the picture.
 - Look before every CROSS. Menus remember the last selected item, so a sequence that worked
   once lands somewhere else the next time. Move, check the highlighted item, then confirm.
 - The interface may be in any language; read it instead of guessing from positions.
@@ -197,6 +198,8 @@ async def press(
         return [text]
     if "changed" in response:
         text += f"; changed {response['changed']:g}% of the screen"
+        if response["ambient"] >= 0.5:
+            text += f" (it moves about {response['ambient']:g}% every moment by itself)"
     return [text, _image(response)]
 
 
@@ -204,13 +207,15 @@ async def press(
 async def wait_screen(
     until: Literal["change", "still"],
     timeout: float = 30,
-    percent: float = 5,
+    percent: float | None = None,
     region: Region = None,
 ) -> list:
     """Wait for the screen to change (loading ends, a dialog appears) or to be still, then
     return it.
 
-    timeout: 1..90 s. percent: for "change", how much of the screen has to differ.
+    timeout: 1..90 s. percent of the screen: for "change", how much has to differ
+      (default 5); for "still", how much may keep moving (default 0.5; an animated theme needs
+      about 3).
     region: only crops the returned picture; the whole screen is watched.
     """
     response = await _call(
