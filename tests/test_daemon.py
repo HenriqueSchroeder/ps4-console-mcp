@@ -91,6 +91,14 @@ async def test_what_retrying_cannot_fix_fails_at_once(daemon, console):
         assert console.sessions == 1
 
 
+async def test_a_failed_login_is_explained_and_not_retried(daemon, console, monkeypatch):
+    monkeypatch.setattr("ps4_console_mcp.remoteplay.session.LOGIN_FAILED_GRACE", 0.1)
+    console.login_state = 2
+    async with running(daemon):
+        assert "load GoldHEN" in (await call("do"))["error"]
+        assert console.sessions == 1
+
+
 async def test_a_passing_failure_is_tried_again(daemon, console, monkeypatch):
     monkeypatch.setattr("ps4_console_mcp.remoteplay.stream.HANDSHAKE_TIMEOUT", 0.3)
     console.mute_streams = 1

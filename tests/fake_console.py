@@ -63,6 +63,7 @@ class FakeConsole:
         self.probe_answers = True
         self.mtu = 1400  # largest packet that gets through, IP and UDP headers included
         self.passcode = False
+        self.login_state = 0  # not 0: the user was not signed in, and no session comes
         self.frozen = False  # a crash: nothing else is sent, and nothing is closed
         self.hang_up_on_probe = False
         self.start_position = 0
@@ -197,6 +198,9 @@ class FakeConsole:
             self._message(session.LOGIN_PIN_REQUEST)
         else:
             await asyncio.sleep(0.02)
+            self._message(session.LOGIN, bytes([self.login_state]))
+            if self.login_state:
+                return
             packed = self._pack(session.SESSION_ID, b"\x4a\x30" + self.session_id)
             if self.split_control:
                 # TCP keeps no message boundaries: two messages glued, cut in odd places.
