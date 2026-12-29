@@ -10,6 +10,7 @@ from conftest import running, until
 from PIL import Image
 
 from ps4_console_mcp import config, protocol
+from ps4_console_mcp.console import Console
 from ps4_console_mcp.daemon import Daemon
 from ps4_console_mcp.protocol import MAX_REQUEST
 
@@ -87,18 +88,29 @@ async def test_busy_console_is_tried_again(daemon, console):
 
 async def test_an_animated_theme_does_not_hold_the_answer(daemon, console, monkeypatch):
     async def animate():
-        shade = 0
+        # Never the same picture twice in a row, however late a sample comes: three shades, and
+        # the next one is chosen each time the client looks.
         while True:
-            shade = (shade + 60) % 240
-            console.color = (shade, shade, shade)
-            await asyncio.sleep(0.05)
+            for shade in (0, 120, 240):
+                console.color = (shade, shade, shade)
+                looks = len(samples)
+                while len(samples) == looks:  # noqa: ASYNC110
+                    await asyncio.sleep(0.005)
 
+    samples = []
+    thumb = Console.thumb
+
+    async def counted(self):
+        picture = await thumb(self)
+        samples.append(picture)
+        return picture
+
+    monkeypatch.setattr(Console, "thumb", counted)
     monkeypatch.setattr("ps4_console_mcp.console.SETTLE_MAX", 3.0)
     async with running(daemon):
         await call("do")
         # The whole picture moves, so nothing the press does can stand out.
         moving = asyncio.create_task(animate())
-        await asyncio.sleep(0.3)
         started = time.monotonic()
         response = await call("do", steps=["UP"], shot=True)
         assert response["ambient"] > 50
