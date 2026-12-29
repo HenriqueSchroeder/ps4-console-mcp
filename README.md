@@ -16,11 +16,11 @@ Desktop, Cursor and any other MCP client.
 
 ## What you need
 
-| | |
+| For | You need |
 |---|---|
 | Computer | Linux, on the same network as the PS4, with [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. macOS is untested; Windows is not supported |
-| PS4, for screen and buttons | Remote Play enabled |
-| PS4, for logs, files and pkgs | [GoldHEN](https://github.com/GoldHEN/GoldHEN) loaded, with FTP and klog on |
+| Screen and buttons | Remote Play enabled on the PS4 |
+| Logs, files and pkgs | [GoldHEN](https://github.com/GoldHEN/GoldHEN) loaded on the PS4, with FTP and klog on |
 
 ## Install
 
@@ -116,7 +116,7 @@ Three prompts chain them: `diagnose`, `install_pkg` and `test_app`.
 
 ### With and without the jailbreak
 
-| | GoldHEN not loaded | GoldHEN loaded |
+| Works | GoldHEN not loaded | GoldHEN loaded |
 |---|---|---|
 | Screen, buttons, `rest_mode`, `wake` | yes | yes |
 | Opening homebrew | no | yes |
@@ -164,7 +164,7 @@ Staying connected also lets the console download updates. To keep your firmware,
 
 ## What has been tested
 
-| | |
+| Where | What |
 |---|---|
 | On one real PS4, with and without GoldHEN loaded | Screen, buttons, stick, rest and wake, kernel log, files, uploading a pkg, opening an app |
 | Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` on a crash as it happens |
