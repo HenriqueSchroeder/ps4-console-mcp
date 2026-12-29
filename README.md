@@ -1,10 +1,15 @@
 # ps4-console-mcp
 
+[![ci](https://github.com/HenriqueSchroeder/ps4-console-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HenriqueSchroeder/ps4-console-mcp/actions/workflows/ci.yml)
+
 Lets an AI agent see and drive a real PS4: it looks at the screen, presses buttons, reads the
 kernel log and uploads pkgs. Made for testing homebrew, and good for anything you would
 otherwise do with a controller in one hand and a terminal in the other.
 
-![An agent opening the PS4 function bar and reading it](docs/demo.png)
+![Asked whether the PS4 keeps the jailbreak in rest mode, the agent checks the status, walks through the settings and reads the answer on the screen](docs/demo.gif)
+
+*Real calls to a real PS4, set to Portuguese: the agent reads the screen, so the language does not
+matter. Waits were shortened; the clock and the profile picture were covered.*
 
 It is an [MCP](https://modelcontextprotocol.io) server, so it works with Claude Code, Claude
 Desktop, Cursor and any other MCP client.
@@ -13,7 +18,7 @@ Desktop, Cursor and any other MCP client.
 
 | | |
 |---|---|
-| Computer | Linux on the same network as the PS4, with [uv](https://docs.astral.sh/uv/getting-started/installation/) |
+| Computer | Linux, on the same network as the PS4, with [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. macOS is untested; Windows is not supported |
 | PS4, for screen and buttons | Remote Play enabled |
 | PS4, for logs, files and pkgs | [GoldHEN](https://github.com/GoldHEN/GoldHEN) loaded, with FTP and klog on |
 
@@ -32,13 +37,17 @@ Settings*, enable Remote Play, choose *Add Device* and leave the PIN on the scre
 ps4-console-mcp setup
 ```
 
-It asks for the console's address and the PIN, and saves a screenshot to prove it works.
+It asks for the console's address (*Settings → Network → View Connection Status*) and the PIN, and
+saves a screenshot to prove it works.
 
 **3. Add it to your agent.** In Claude Code:
 
 ```sh
-claude mcp add ps4 -- ps4-console-mcp mcp
+claude mcp add --scope user ps4 -- ps4-console-mcp mcp
 ```
+
+Then open a new session; `/mcp` shows it connected. Without `--scope user` it is added only to the
+current folder.
 
 <details>
 <summary>Other clients (JSON)</summary>
@@ -59,15 +68,26 @@ If the client does not find the command, give its full path: `which ps4-console-
 
 **4. Ask for something.**
 
-> Open the settings on my PS4 and tell me the firmware version.
+On any console:
 
-> Install build/myapp.pkg on the PS4, open it, and tell me why it crashes.
+> What is on my PS4 screen right now?
+
+> Is my PS4 set to download system updates by itself?
+
+> Put the PS4 to rest. / Wake it up.
+
+With GoldHEN loaded:
+
+> Open my app on the PS4, go through its menus and show me what it logs.
+
+> Did anything crash on the PS4? Explain the report.
+
+> Send build/myapp.pkg to the PS4 and install it.
 
 ### Accounts
 
 The default fits GoldHEN's offline accounts. For a user signed in to PSN, pass its account id in
-base64: `setup --account-id ...`. That path has not been tested: reports are
-welcome.
+base64: `setup --account-id ...`. That path has not been tested.
 
 ## Tools
 
@@ -113,26 +133,45 @@ ps4-console-mcp shot tv.jpg    # save a screenshot
 ps4-console-mcp address        # find the console when its address changed
 ps4-console-mcp wake           # wake it from rest mode
 ps4-console-mcp stop           # stop the background daemon
-uv tool upgrade ps4-console-mcp
 ```
+
+To update: `uv tool upgrade ps4-console-mcp`. To remove: `ps4-console-mcp stop`,
+`claude mcp remove --scope user ps4`, `uv tool uninstall ps4-console-mcp`, and delete
+`~/.config/ps4-console-mcp`, which holds the pairing keys.
+
+## Turning it off and on
+
+`rest_mode` puts the console to sleep and `wake` brings it back, in 25 to 50 s. A console that is
+fully off can only be turned on by hand. In *Settings → Power Save Settings → Set Features Available
+in Rest Mode*:
+
+| Turn on | So that |
+|---|---|
+| *Stay Connected to the Internet* and *Enable Turning On PS4 from Network* | `wake` works |
+| *Keep Application Suspended* | GoldHEN is still loaded after waking. Without it, resting shuts the console down and the jailbreak is lost |
+
+Staying connected also lets the console download updates. To keep your firmware, first turn off
+*System Software Update Files* in *Settings → System → Automatic Downloads*.
 
 ## Good to know
 
 - **Your controller disconnects from its profile while the agent plays.** That is how Remote Play
   works. The session ends when the agent calls `release`, or after 2 minutes idle.
-- **On and off means rest mode.** `rest_mode` puts the console to sleep and `wake` brings it back,
-  if *Stay Connected to the Internet* and *Enable Turning On PS4 from Network* are on in *Settings →
-  Power Save Settings → Set Features Available in Rest Mode*. Waking takes 25 to 50 s. A console
-  that is fully off can only be turned on by hand. Staying connected also lets the console download
-  updates: to keep a firmware, first turn off *System Software Update Files* in *Settings → System →
-  Automatic Downloads*.
-- **To keep the jailbreak while resting**, turn on *Keep Application Suspended* in that same menu:
-  GoldHEN, FTP and klog were back after waking. With it off, the console shuts down to rest and
-  GoldHEN has to be loaded again. Tested on one console; yours may differ.
 - **The agent can press anything you can**, including *Delete* and *Buy*. The server tells it to
   ask first, but that is an instruction, not a lock: keep your client's approval on for `press`,
   `rest_mode` and `push_pkg` until you trust it.
 - **What is on the screen goes to your AI provider**: user names, messages, whatever is there.
+
+## What has been tested
+
+| | |
+|---|---|
+| On one real PS4, with and without GoldHEN loaded | Screen, buttons, stick, rest and wake, kernel log, files, uploading a pkg, opening an app |
+| Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` on a crash as it happens |
+| Not yet | Installing a pkg to the end, PSN accounts, consoles that never had GoldHEN |
+
+If you try one of these, or another firmware,
+[tell us how it went](https://github.com/HenriqueSchroeder/ps4-console-mcp/issues).
 
 More in [troubleshooting](docs/troubleshooting.md) and [how it works](docs/how-it-works.md).
 
