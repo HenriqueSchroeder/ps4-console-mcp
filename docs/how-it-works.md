@@ -13,7 +13,8 @@ agent ──stdio── ps4-console-mcp mcp ──unix socket── daemon ─�
   gives up on a call, its queued input is dropped instead of being pressed later.
 - **Nothing listens on the network.** The socket is only accessible to your user.
 - **Limits on purpose.** `push_pkg` sends only real pkg files, only to `/data/pkg`; reading is
-  restricted to `/data`, because the rest of the disk holds accounts and licenses.
+  restricted to `/data`, because the rest of the disk holds accounts and licenses. `list_apps` looks
+  outside it, in fixed folders, and returns only title ids.
 
 ## The Remote Play client
 
@@ -26,11 +27,12 @@ dependencies other than `cryptography` and `av` (FFmpeg).
 | `session` | Control channel over TCP; ties everything together |
 | `stream`, `takion`, `messages` | UDP stream: handshake, packets, protobuf messages |
 | `crypto`, `keys` | Ciphers and key tables |
+| `power` | Wake-up, and telling rest from on (UDP 987) |
 | `video` | Joins the pieces of each frame and decodes them |
 
 Compared with pyremoteplay 0.7.6, it retries lost handshake packets, handles control messages
 split or joined by TCP, waits for the confirmation of rest mode, does not depend on network
-discovery, and installs without a compiler. It leaves out audio, PS5, wake-up and forward error
+discovery, and installs without a compiler. It leaves out audio, PS5 and forward error
 correction: after a lost frame it asks the console for a clean one.
 
 ## Tests

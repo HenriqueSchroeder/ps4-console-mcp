@@ -5,6 +5,8 @@ import json
 import logging
 import time
 
+from PIL.Image import Image
+
 from . import config, screen
 from .remoteplay.errors import Refused, RemotePlayError
 from .remoteplay.register import Registration
@@ -24,6 +26,7 @@ SETTLE_FIRST = 0.4
 SETTLE_EVERY = 0.25
 SETTLE_MAX = 3.0
 STILL_BELOW = 0.5  # % of the screen
+AMBIENT_MARGIN = 2  # measured on an animated theme: 0.8 to 1.7 at rest, 16 for a menu move
 CLEAN_FRAME_TIMEOUT = 2.0
 CENTER = (0.0, 0.0)
 STICK_EVERY = 0.1
@@ -127,21 +130,29 @@ class Console:
     async def thumb(self):
         return screen.thumb((await self._session.next_frame(FRAME_TIMEOUT)).image)
 
-    async def settle(self, seconds: float | None) -> None:
-        """Wait a fixed time or, with None, until the picture stops moving."""
+    async def ambient(self) -> tuple[Image, float]:
+        """The picture, and how much of it moves with nobody touching it: animated themes and
+        games never stop."""
+        before = await self.thumb()
+        await asyncio.sleep(SETTLE_EVERY)
+        after = await self.thumb()
+        return after, screen.difference(before, after)
+
+    async def settle(self, seconds: float | None, ambient: float = 0) -> None:
+        """Wait a fixed time or, with None, until only the ambient motion is left."""
         if seconds is not None:
             await asyncio.sleep(seconds)
             return
         await asyncio.sleep(SETTLE_FIRST)
-        await self.wait_still(SETTLE_MAX)
+        await self.wait_still(SETTLE_MAX, max(STILL_BELOW, AMBIENT_MARGIN * ambient))
 
-    async def wait_still(self, timeout: float) -> bool:
+    async def wait_still(self, timeout: float, percent: float = STILL_BELOW) -> bool:
         deadline = time.monotonic() + timeout
         before = await self.thumb()
         while time.monotonic() < deadline:
             await asyncio.sleep(SETTLE_EVERY)
             after = await self.thumb()
-            if screen.difference(before, after) < STILL_BELOW:
+            if screen.difference(before, after) < percent:
                 return True
             before = after
         return False

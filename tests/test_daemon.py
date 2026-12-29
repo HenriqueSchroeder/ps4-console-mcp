@@ -3,12 +3,14 @@ import base64
 import io
 import json
 import os
+import time
 
 import pytest
 from conftest import running, until
 from PIL import Image
 
 from ps4_console_mcp import config, protocol
+from ps4_console_mcp.console import Console
 from ps4_console_mcp.daemon import Daemon
 from ps4_console_mcp.protocol import MAX_REQUEST
 
@@ -84,10 +86,51 @@ async def test_busy_console_is_tried_again(daemon, console):
         assert (await call("do"))["ok"]
 
 
+async def test_an_animated_theme_does_not_hold_the_answer(daemon, console, monkeypatch):
+    async def animate():
+        # Never the same picture twice in a row, however late a sample comes: three shades, and
+        # the next one is chosen each time the client looks.
+        while True:
+            for shade in (0, 120, 240):
+                console.color = (shade, shade, shade)
+                looks = len(samples)
+                while len(samples) == looks:  # noqa: ASYNC110
+                    await asyncio.sleep(0.005)
+
+    samples = []
+    thumb = Console.thumb
+
+    async def counted(self):
+        picture = await thumb(self)
+        samples.append(picture)
+        return picture
+
+    monkeypatch.setattr(Console, "thumb", counted)
+    monkeypatch.setattr("ps4_console_mcp.console.SETTLE_MAX", 3.0)
+    async with running(daemon):
+        await call("do")
+        # The whole picture moves, so nothing the press does can stand out.
+        moving = asyncio.create_task(animate())
+        started = time.monotonic()
+        response = await call("do", steps=["UP"], shot=True)
+        assert response["ambient"] > 50
+        assert time.monotonic() - started < 2.5
+        assert (await call("watch", until="still", timeout=1))["happened"] is False
+        moving.cancel()
+
+
 async def test_what_retrying_cannot_fix_fails_at_once(daemon, console):
     console.passcode = True
     async with running(daemon):
         assert "passcode" in (await call("do"))["error"]
+        assert console.sessions == 1
+
+
+async def test_a_failed_login_is_explained_and_not_retried(daemon, console, monkeypatch):
+    monkeypatch.setattr("ps4_console_mcp.remoteplay.session.LOGIN_FAILED_GRACE", 0.1)
+    console.login_state = 2
+    async with running(daemon):
+        assert "choose the user" in (await call("do"))["error"]
         assert console.sessions == 1
 
 

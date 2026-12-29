@@ -85,3 +85,18 @@ def test_keys_do_not_show_up_in_logs():
 def test_bad_hosts(host):
     with pytest.raises(config.ConfigError):
         config.check_host(host)
+
+
+async def test_address_finds_the_console_that_moved(paired, monkeypatch, capsys):
+    found = ["10.0.0.7"]
+
+    async def find(_near):
+        return found
+
+    monkeypatch.setattr(cli.server, "find_consoles", find)
+    await run(monkeypatch, "address")
+    assert config.load_host() == "10.0.0.7"
+    for found[:], message in (([], "No console"), (["10.0.0.8", "10.0.0.9"], "Choose one")):
+        with pytest.raises(SystemExit, match=message):
+            await run(monkeypatch, "address")
+        assert config.load_host() == "10.0.0.7"

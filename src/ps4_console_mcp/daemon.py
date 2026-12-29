@@ -8,6 +8,7 @@ profile away from the real controller, which then disconnects.
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -17,8 +18,8 @@ import time
 import regex
 
 from . import __version__, config
-from .console import Console
-from .klog import KlogBuffer, KlogReader
+from .console import STILL_BELOW, Console
+from .klog import KlogBuffer, KlogReader, find_crashes
 from .protocol import MAX_REQUEST
 from .screen import check_region, difference
 from .steps import parse_steps
@@ -28,6 +29,8 @@ log = logging.getLogger(__name__)
 IDLE_DEFAULT = 120.0
 EXIT_AFTER_DEFAULT = 6 * 3600.0
 MAX_GREP = 200
+CHANGE_FROM = 5.0  # % of the screen
+MAX_CRASHES = 5
 MAX_KLOG_LINES = 2000
 # Lets the goodbye packets leave before the process does.
 TEARDOWN_GRACE = 0.5
@@ -87,6 +90,7 @@ class Daemon:
             "rest_mode": self._rest_mode,
             "klog": self._klog,
             "klog_mark": self._klog_mark,
+            "crashes": self._crashes,
             "klog_wait": self._klog_wait,
             "stop": self._stop,
         }
@@ -131,13 +135,16 @@ class Daemon:
             try:
                 result: dict = {"steps": len(steps)}
                 shot = bool(request.get("shot"))
-                before = await self.console.thumb() if steps and shot else None
+                before, ambient = None, 0.0
+                if steps and shot:
+                    before, ambient = await self.console.ambient()
                 await self.console.run(steps, gap)
                 if shot:
                     if steps or settle:
-                        await self.console.settle(settle)
+                        await self.console.settle(settle, ambient)
                     if before is not None:
                         result["changed"] = difference(before, await self.console.thumb())
+                        result["ambient"] = ambient
                     result["jpeg"] = await self._jpeg(region)
                 return result
             finally:
@@ -145,7 +152,7 @@ class Daemon:
 
     async def _watch(self, request: dict) -> dict:
         timeout = _number(request, "timeout", 30, 1, MAX_CALL_SECONDS)
-        percent = _number(request, "percent", 5, 0.5, 100)
+        percent = _number(request, "percent", None, 0.5, 100)
         region = check_region(request.get("region"))
         until = request.get("until")
         if until not in ("change", "still"):
@@ -154,8 +161,8 @@ class Daemon:
             await self._connect()
             try:
                 if until == "still":
-                    happened = await self.console.wait_still(timeout)
-                elif happened := await self.console.wait_change(timeout, percent):
+                    happened = await self.console.wait_still(timeout, percent or STILL_BELOW)
+                elif happened := await self.console.wait_change(timeout, percent or CHANGE_FROM):
                     await self.console.settle(None)
                 return {"happened": happened, "jpeg": await self._jpeg(region)}
             finally:
@@ -176,6 +183,9 @@ class Daemon:
     # Commands that do not touch the session
 
     async def _status(self, _request: dict) -> dict:
+        # A daemon that has just started does not know about klog yet.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.klog_reader.tried.wait(), 4)
         return {
             "session": "open" if self.console.ready else "closed",
             "klog_connected": self.klog_reader.connected,
@@ -187,6 +197,15 @@ class Daemon:
         max_lines = int(_number(request, "max_lines", 200, 1, MAX_KLOG_LINES))
         lines = self.klog.since(since, _pattern(request, "grep"), max_lines)
         return {"connected": self.klog_reader.connected, **lines}
+
+    async def _crashes(self, request: dict) -> dict:
+        since = int(_number(request, "since", 0, 0, 2**53))
+        lines = [line for line in self.klog.lines if line.seq >= since]
+        return {
+            "connected": self.klog_reader.connected,
+            "crashes": find_crashes(lines)[-MAX_CRASHES:],
+            "next": self.klog.next_seq,
+        }
 
     async def _klog_mark(self, _request: dict) -> dict:
         return {"next": self.klog.next_seq}

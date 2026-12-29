@@ -19,11 +19,13 @@ log = logging.getLogger(__name__)
 
 _MESSAGE = Struct("!IHxx")
 MAX_MESSAGE = 1 << 20
-LOGIN_PIN_REQUEST, SESSION_ID = 0x04, 0x33
+LOGIN_PIN_REQUEST, LOGIN, SESSION_ID = 0x04, 0x05, 0x33
 HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, STANDBY = 0xFE, 0x1FE, 0x50
 
 DEVICE_ID_PREFIX = bytes.fromhex("00180000000700400080")
 PROBE_TIMEOUT = 3.0
+SESSION_ID_TIMEOUT = 10.0
+LOGIN_FAILED_GRACE = 3.0
 # Video never pauses, not even on a still screen: silence means the console crashed, lost power
 # or left the network, and none of those closes the TCP connection.
 SILENCE_TIMEOUT = 6.0
@@ -61,6 +63,7 @@ class Session:
         self._stream: Stream | None = None
         self._dirty = True  # until a keyframe comes, at the start and after every loss
         self._watching: asyncio.Task | None = None
+        self._login = 0
         self.closed = asyncio.Event()
         self.end_reason = ""
 
@@ -99,8 +102,13 @@ class Session:
         reader = await self._authenticate(port, nonce)
         self._reading = asyncio.create_task(self._read_control(reader))
         try:
-            session_id = await asyncio.wait_for(asyncio.shield(self._session_id), 10)
+            session_id = await self._wait_session_id()
         except TimeoutError:
+            if self._login:
+                raise Refused(
+                    f"the console did not sign the user in (state {self._login}): on the "
+                    "console, choose the user this was paired with, then try again"
+                ) from None
             raise RemotePlayError("the console did not start the session") from None
         mtu, rtt = await self._probe(probe_port, session_id)
         self._still_open()
@@ -113,6 +121,19 @@ class Session:
         await stream.start(session_id, self._encrypt_spec, mtu, rtt)
         self._still_open()
         self._watching = asyncio.create_task(self._watch(stream))
+
+    async def _wait_session_id(self) -> bytes:
+        deadline = self._loop.time() + SESSION_ID_TIMEOUT
+        while True:
+            # A failed login is final in practice, but the console says so in passing and keeps
+            # the connection: leave it a moment to prove otherwise.
+            limit = LOGIN_FAILED_GRACE if self._login else 0.25
+            wait = min(limit, deadline - self._loop.time())
+            try:
+                return await asyncio.wait_for(asyncio.shield(self._session_id), max(wait, 0))
+            except TimeoutError:
+                if limit == LOGIN_FAILED_GRACE or self._loop.time() >= deadline:
+                    raise
 
     def _still_open(self) -> None:
         """The control channel may end the session while `open` waits for something else."""
@@ -236,6 +257,8 @@ class Session:
             except UnicodeDecodeError:
                 raw = raw.decode("latin-1").encode()
             self._session_id.set_result(raw)
+        elif kind == LOGIN and payload:
+            self._login = payload[0]  # 0 is success
         elif kind == LOGIN_PIN_REQUEST:
             raise Refused(
                 "this PS4 user has a login passcode: remove it, or pair with another user"
