@@ -106,8 +106,8 @@ class Session:
         except TimeoutError:
             if self._login:
                 raise Refused(
-                    f"the console did not sign the user in (state {self._login}). With an offline "
-                    "account, load GoldHEN; with a PSN account, sign in on the console"
+                    f"the console did not sign the user in (state {self._login}): on the "
+                    "console, choose the user this was paired with, then try again"
                 ) from None
             raise RemotePlayError("the console did not start the session") from None
         mtu, rtt = await self._probe(probe_port, session_id)

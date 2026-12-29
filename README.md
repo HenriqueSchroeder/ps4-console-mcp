@@ -66,8 +66,8 @@ If the client does not find the command, give its full path: `which ps4-console-
 ### Accounts
 
 The default fits GoldHEN's offline accounts. For a user signed in to PSN, pass its account id in
-base64: `setup --account-id ...`. That path has not been tested, and neither has a console
-without GoldHEN: reports are welcome.
+base64: `setup --account-id ...`. That path has not been tested: reports are
+welcome.
 
 ## Tools
 
