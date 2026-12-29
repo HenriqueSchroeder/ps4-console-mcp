@@ -63,6 +63,9 @@ class FakeConsole:
         self.probe_answers = True
         self.mtu = 1400  # largest packet that gets through, IP and UDP headers included
         self.passcode = False
+        self.frozen = False  # a crash: nothing else is sent, and nothing is closed
+        self.hang_up_on_probe = False
+        self.start_position = 0
         self.mute_streams = 0  # how many sessions get no answer on the stream port
         self.drop_first = set()  # chunk types whose first packet is ignored
         self.drop_frames = set()  # frame numbers that lose one unit
@@ -263,6 +266,8 @@ class FakeConsole:
         return messages.encode({1: messages.BANG, messages.BANG_PAYLOAD: messages.encode(bang)})
 
     def _on_probe(self, udp, data, addr):
+        if self.hang_up_on_probe:
+            self.hang_up()
         if not self.probe_answers:
             return
         if takion.media_type(data):
@@ -344,20 +349,33 @@ class FakeConsole:
         return image
 
     async def _video(self, udp, addr, encoder):
-        position = number = packet_index = 0
+        position = self.start_position
+        number = packet_index = 0
         while not udp.transport.is_closing():
+            if self.frozen:
+                await asyncio.sleep(0.05)
+                continue
             number = (number + 1) % 0x10000
             data = encoder.encode(self.picture(), udp.keyframe)
             udp.keyframe = False
             units = [data[i : i + UNIT] for i in range(0, len(data), UNIT)]
             for index, unit in enumerate(units):
                 body = udp.outbound.crypt(b"\0\0" + unit, position)
+                low = position % 2**32
                 word = index << 21 | (len(units) - 1) << 10
                 head = pack(
-                    "!BHHIBII", takion.VIDEO, packet_index % 0x10000, number, word, 6, 0, position
+                    "!BHHIBII",
+                    takion.VIDEO,
+                    packet_index % 0x10000,
+                    number,
+                    word,
+                    6,
+                    0,
+                    low,
                 )
                 packet_index += 1
                 position += -(-len(body) // 16) * 16
+                self.position = position
                 if number in self.drop_frames and index == 0:
                     continue
                 udp.transport.sendto(head + bytes(3) + body, addr)

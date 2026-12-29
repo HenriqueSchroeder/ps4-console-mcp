@@ -43,6 +43,11 @@ class FrameAssembler:
         self._units: dict[int, bytes] = {}
         self._last_complete: int | None = None
 
+    def missing(self) -> tuple[int, int]:
+        start = ((self._last_complete or 0) + 1) % 0x10000
+        end = start if self._frame is None else self._frame
+        return start, end if _ahead(end, start) > 0 else start
+
     def add(self, unit: VideoUnit) -> bytes | None:
         """The whole frame once its last missing unit arrives."""
         if self._frame is not None and _ahead(unit.frame, self._frame) < 0:

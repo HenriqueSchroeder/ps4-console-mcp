@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 from conftest import until
@@ -88,6 +89,64 @@ async def test_a_lost_frame_is_asked_again_and_recovers(console):
     assert console.corrupt[0] == (10, 10)
     await until(lambda: not session.degraded)
     assert session.stream.lost_frames == 1
+    session.close()
+
+
+async def test_a_loss_in_the_first_frame_is_asked_again(console):
+    console.drop_frames = {1}
+    session = session_for(console)
+    await session.open()
+    assert (await session.next_frame(3)).number == 1
+    session.close()
+
+
+async def test_losses_close_together_all_recover(console):
+    console.drop_frames = {10, 12}
+    session = session_for(console)
+    await session.open()
+    await until(lambda: session.stream.lost_frames == 2)
+    await until(lambda: not session.degraded, timeout=2)
+    session.close()
+
+
+async def test_a_crashed_console_ends_the_session(console, monkeypatch):
+    monkeypatch.setattr("ps4_console_mcp.remoteplay.session.SILENCE_TIMEOUT", 0.6)
+    session = session_for(console)
+    await session.open()
+    await asyncio.sleep(1)
+    assert session.ready
+    console.frozen = True
+    await until(lambda: not session.ready, timeout=3)
+    assert "went silent" in session.end_reason
+
+
+async def test_hanging_up_while_opening_leaves_nothing_behind(console):
+    console.hang_up_on_probe = True
+    before = threading.active_count()
+    session = session_for(console)
+    with pytest.raises(RemotePlayError, match="closed the session"):
+        await session.open()
+    assert session._stream is None and session._decoder is None
+    assert threading.active_count() == before
+
+
+async def test_video_survives_the_wrap_of_the_keystream_position(console):
+    console.start_position = 2**32 - 30_000
+    session = session_for(console)
+    await session.open()
+    first = await session.next_frame(3)
+    assert console.position < 2**32
+    for shade in range(100):  # new pictures make bigger frames
+        console.color = (shade * 2, 255 - shade * 2, 90)
+        await asyncio.sleep(0.02)
+        if console.position > 2**32 + 5000:
+            break
+    assert console.position > 2**32 + 5000
+    console.color = (250, 0, 0)
+    await asyncio.sleep(0.4)
+    assert session.frame.number > first.number
+    red, green, _ = session.frame.image.to_image().getpixel((1000, 600))
+    assert red > 200 and green < 60
     session.close()
 
 

@@ -164,7 +164,7 @@ def parse_video(packet: bytes, cipher: StreamCipher) -> VideoUnit:
         index=units >> 21,
         sources=total - (units & 0x3FF),
         total=total,
-        data=cipher.remote.crypt(packet[offset:], position),
+        data=cipher.remote.crypt_received(packet[offset:], position),
     )
 
 

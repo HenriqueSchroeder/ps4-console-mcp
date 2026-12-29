@@ -93,6 +93,7 @@ class DirectionCipher:
         self._key, self._iv = digest[:BLOCK], digest[BLOCK:]
         self._gmac_base = _gmac_key(0, self._key, self._iv)
         self._gmac_cached = (0, self._gmac_base)
+        self._last_position = 0
 
     def crypt(self, data: bytes, position: int) -> bytes:
         """Encrypt or decrypt (same operation) `data` found at `position` of the stream."""
@@ -102,6 +103,13 @@ class DirectionCipher:
         mask = (1 << 128) - 1
         ivs = b"".join(((counter + i) & mask).to_bytes(BLOCK, "little") for i in range(blocks))
         return xor(data, _aes_ecb(self._key, ivs)[skip : skip + len(data)])
+
+    def crypt_received(self, data: bytes, low: int) -> bytes:
+        """Packets carry the low 32 bits of the position, which wrap after 4 GiB of video."""
+        delta = (low - self._last_position + (1 << 31)) % (1 << 32) - (1 << 31)
+        position = max(self._last_position + delta, low)
+        self._last_position = max(self._last_position, position)
+        return self.crypt(data, position)
 
     def gmac(self, packet: bytes, position: int) -> bytes:
         index = max(position - 1, 0) // GMAC_REFRESH_KEY_POS

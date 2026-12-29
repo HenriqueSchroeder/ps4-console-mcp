@@ -24,6 +24,11 @@ HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, STANDBY = 0xFE, 0x1FE, 0x50
 
 DEVICE_ID_PREFIX = bytes.fromhex("00180000000700400080")
 PROBE_TIMEOUT = 3.0
+# Video never pauses, not even on a still screen: silence means the console crashed, lost power
+# or left the network, and none of those closes the TCP connection.
+SILENCE_TIMEOUT = 6.0
+CLEAN_FRAME_EVERY = 0.5
+CLEAN_FRAME_TRIES = 10
 
 
 def _control_cipher(nonce: bytes, rp_key: bytes) -> ControlCipher:
@@ -54,7 +59,8 @@ class Session:
         self._new_frame = asyncio.Event()
         self._decoder: Decoder | None = None
         self._stream: Stream | None = None
-        self._dirty = False  # a frame was lost and no keyframe came since
+        self._dirty = True  # until a keyframe comes, at the start and after every loss
+        self._watching: asyncio.Task | None = None
         self.closed = asyncio.Event()
         self.end_reason = ""
 
@@ -97,9 +103,35 @@ class Session:
         except TimeoutError:
             raise RemotePlayError("the console did not start the session") from None
         mtu, rtt = await self._probe(probe_port, session_id)
+        self._still_open()
+        stream = await Stream.open(self.host, stream_port, self._frame_data, self.close)
+        if self.closed.is_set():
+            stream.close()
+        self._still_open()
+        self._stream = stream
         self._decoder = Decoder(self._decoded)
-        self._stream = await Stream.open(self.host, stream_port, self._frame_data, self.close)
-        await self._stream.start(session_id, self._encrypt_spec, mtu, rtt)
+        await stream.start(session_id, self._encrypt_spec, mtu, rtt)
+        self._still_open()
+        self._watching = asyncio.create_task(self._watch(stream))
+
+    def _still_open(self) -> None:
+        """The control channel may end the session while `open` waits for something else."""
+        if self.closed.is_set():
+            raise RemotePlayError(self.end_reason)
+
+    async def _watch(self, stream: Stream) -> None:
+        tries = 0
+        while not self.closed.is_set():
+            await asyncio.sleep(CLEAN_FRAME_EVERY)
+            if self._loop.time() - stream.last_packet_at > SILENCE_TIMEOUT:
+                self.close("the console went silent: it crashed, turned off or left the network")
+            elif not self._dirty:
+                tries = 0
+            elif tries < CLEAN_FRAME_TRIES:
+                tries += 1
+                stream.request_clean_frame()
+            else:
+                self._dirty = False  # it recovered without a keyframe, or never will
 
     async def _connect(self, port: int, path: str, headers: dict[str, str]):
         reader, writer = await asyncio.wait_for(asyncio.open_connection(self.host, port), 5)
@@ -280,8 +312,9 @@ class Session:
             self._decoder.close()
         if self._writer:
             self._writer.close()
-        if self._reading and self._reading is not asyncio.current_task():
-            self._reading.cancel()
+        for task in (self._reading, self._watching):
+            if task and task is not asyncio.current_task():
+                task.cancel()
         if not self._session_id.done():
             self._session_id.set_exception(error or RemotePlayError(why))
             self._session_id.exception()  # open() may already be gone

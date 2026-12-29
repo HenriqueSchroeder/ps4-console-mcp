@@ -23,7 +23,6 @@ UDP_OVERHEAD = 28
 LOCAL_TAG = 1
 RETRY_EVERY = 0.5
 HANDSHAKE_TIMEOUT = 5.0
-# A frame lost on the way back is asked again at most this often.
 CORRUPT_EVERY = 0.2
 RECEIVE_BUFFER = 2 * 1024 * 1024
 STREAM_VERSION = 9
@@ -36,6 +35,7 @@ class Association(asyncio.DatagramProtocol):
     def __init__(self):
         self.transport: asyncio.DatagramTransport | None = None
         self.remote_tag = 0
+        self.last_packet_at = asyncio.get_running_loop().time()
         self.tsn = 1
         self.cipher: StreamCipher | None = None
         self._waiting: dict[object, asyncio.Future] = {}
@@ -58,6 +58,7 @@ class Association(asyncio.DatagramProtocol):
         log.debug("stream socket: %s", exc)
 
     def datagram_received(self, data, addr):
+        self.last_packet_at = asyncio.get_running_loop().time()
         try:
             if takion.media_type(data):
                 self.on_media(data)
@@ -265,13 +266,16 @@ class Stream(Association):
     def _lost(self, start: int, end: int) -> None:
         self.lost_frames += (end - start) % 0x10000 + 1
         self._on_frame_data(b"", True)
-        self.request_clean_frame(start, end)
+        # Losses in between are covered by the session, which asks until a keyframe comes.
+        if time.monotonic() - self._last_corrupt >= CORRUPT_EVERY:
+            self.request_clean_frame(start, end)
 
-    def request_clean_frame(self, start: int, end: int) -> None:
-        now = time.monotonic()
-        if now - self._last_corrupt >= CORRUPT_EVERY:
-            self._last_corrupt = now
-            self.send_data(messages.corrupt_frame(start, end), 2)
+    def request_clean_frame(self, start: int | None = None, end: int | None = None) -> None:
+        """Without a range, everything since the last whole frame."""
+        if start is None or end is None:
+            start, end = self._assembler.missing()
+        self._last_corrupt = time.monotonic()
+        self.send_data(messages.corrupt_frame(start, end), 2)
 
     def button(self, name: str, pressed: bool) -> None:
         self._events.appendleft(takion.button_event(name, pressed))
