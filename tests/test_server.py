@@ -24,7 +24,7 @@ async def test_tools_and_their_hints():
         "rest_mode",
         "push_pkg",
     }
-    assert tools.keys() - reading == {"press", "rest_mode", "push_pkg", "release"}
+    assert tools.keys() - reading == {"press", "rest_mode", "wake", "push_pkg", "release"}
 
 
 async def test_prompts():
@@ -64,7 +64,8 @@ async def test_status_tells_what_to_do(daemon, monkeypatch):
     async with running(daemon):
         result = await server.status()
     assert result["paired"] and not result["remote_play"]
-    assert result["hints"] == ["the console does not answer: ask the user to turn it on"]
+    (hint,) = result["hints"]
+    assert all(word in hint for word in ("`wake`", "address`", "turn it on"))
 
 
 async def test_unconfigured():

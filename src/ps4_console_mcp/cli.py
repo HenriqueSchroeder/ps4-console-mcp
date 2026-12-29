@@ -63,6 +63,8 @@ async def cmd_doctor(_args) -> None:
     _say(paired, "paired" if paired else f"not paired: run `{config.NAME} setup`")
     reach = await server.reachability(host)
     _say(reach["remote_play"], "Remote Play (9295)")
+    if not any(reach.values()):
+        print(f"        off, resting (`{config.NAME} wake`) or moved (`{config.NAME} address`)")
     _say(reach["ftp"], "GoldHEN FTP (2121), for files and pkgs")
     status = await _daemon({"cmd": "status"})
     if not status["klog_connected"]:
@@ -70,6 +72,35 @@ async def cmd_doctor(_args) -> None:
         status = await _daemon({"cmd": "status"})
     _say(status["klog_connected"], "GoldHEN klog (3232)")
     print(f"\nDaemon logs: {protocol.where_logs_are()}")
+
+
+async def cmd_address(args) -> None:
+    """Routers hand out new addresses; the pairing stays valid."""
+    host = args.host
+    if not host:
+        old = config.load_host()
+        try:
+            found = await server.find_consoles(old)
+        except ValueError:
+            sys.exit(f"Cannot search around {old!r}: run `{config.NAME} address <address>`.")
+        if len(found) != 1:
+            sys.exit(
+                "Remote Play answers at: " + ", ".join(found) + ". Choose one: "
+                f"`{config.NAME} address <address>`."
+                if found
+                else "No console found: it is off, resting or on another network."
+            )
+        host = found[0]
+    config.save_host(host)
+    await _stop_daemon()
+    print(f"The console is now at {host}.")
+
+
+async def cmd_wake(_args) -> None:
+    try:
+        print(await server.wake())
+    except server.ToolError as error:
+        sys.exit(f"error: {error}")
 
 
 async def cmd_shot(args) -> None:
@@ -130,6 +161,10 @@ def main() -> None:
     shot = commands.add_parser("shot", help="save a screenshot")
     shot.add_argument("file", type=Path, help="JPEG to write")
     shot.set_defaults(run=cmd_shot)
+    address = commands.add_parser("address", help="find the console after its address changed")
+    address.add_argument("host", nargs="?", help="new address; without it, search the network")
+    address.set_defaults(run=cmd_address)
+    commands.add_parser("wake", help="wake from rest mode").set_defaults(run=cmd_wake)
     commands.add_parser("stop", help="stop the daemon").set_defaults(run=cmd_stop)
     load = commands.add_parser("import", help="reuse the pairing of a pyremoteplay profile file")
     load.add_argument("host", help="address of the PS4")
