@@ -77,8 +77,9 @@ class FakePs4Debug:
 
     # ptrace only obeys the thread that attached, so everything happens in this one.
     def _main(self) -> None:
-        app = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        app = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
         self.poll = app.poll
+        self.stdin = app.stdin
         self.pid = app.pid
         listener = socket.create_server(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
@@ -105,6 +106,7 @@ class FakePs4Debug:
             for client in list(self.clients):
                 self._hang_up(client)
             listener.close()
+            app.stdin.close()
             with contextlib.suppress(OSError):
                 os.kill(self.pid, signal.SIGKILL)
             if not self.gone:
@@ -368,6 +370,9 @@ class FakePs4Debug:
                 reply(ok + self._pack(self._regs(words[0])))
         elif command == 0xBDBB0010:
             assert words[0] == 0, "the bridge must not use the pause that does not work"
+            if ("continue",) not in self.log:
+                self.stdin.write(b"!")
+                self.stdin.flush()
             self.log.append(("continue",))
             self._run_all()
             reply(ok)

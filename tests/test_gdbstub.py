@@ -246,7 +246,7 @@ async def test_other_signals_stop_but_do_not_end_it(debug):
     session = await debug(SIGNALS)
     output = await session.gdb("continue", "break twice", "continue", "print value")
     assert "received signal SIGUSR1" in output
-    assert values(output)[0] > 200
+    assert values(output)[0] > 20
 
 
 async def test_nothing_is_ever_written(debug):
