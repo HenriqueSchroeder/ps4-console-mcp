@@ -48,7 +48,7 @@ NO_SESSION = "nothing is being debugged: call debug_attach"
 UNAVAILABLE = "<unavailable>"
 NOT_READ = "it may be in a floating-point register, and those cannot be read"
 REFERENCE = re.compile(r"@0x[0-9a-f]+")
-FLOATING = re.compile(r"\b(float|double|_Complex|_Float\w+|__m\d+\w*|__vector)\b")
+FLOATING = re.compile(r"\b(float|double|_Complex|_Float\w+|__m\d+\w*|vector_size)\b")
 COMMENT = re.compile(r"/\*.*?\*/", re.S)
 WHOLE = re.compile(
     r"\s*(const |volatile )*(unsigned|signed|char|short|int|long|bool|_Bool|u?int\d+_t|s?size_t)\b"
@@ -567,7 +567,8 @@ class Debugger:
             where = await self._look_at(session, thread, frame)
             value = await self._value(session, where, text)
             if REFERENCE.fullmatch(value):  # only says where it points
-                value += f": {await self._value(session, where, f'*&({text})')}"
+                with contextlib.suppress(DebugError):
+                    value += f": {await self._value(session, where, f'*&({text})')}"
             return {"value": _cut(value, MAX_PRINT)}
 
         return await self._ask(look)
@@ -700,7 +701,11 @@ class Debugger:
         await self._hide_scratch(session, False)  # some prologues need them to find the caller
         for frame in range(limit + 1):
             where = self._where(session, thread, frame)
-            if "inlined into frame" not in await session.gdb.console("info frame", where):
+            try:
+                about = await session.gdb.console("info frame", where)
+            except DebugError:  # a broken stack, as after some crashes
+                return frame + 1
+            if "inlined into frame" not in about:
                 return frame + 1
         return limit + 1
 
@@ -775,10 +780,13 @@ class Debugger:
         except DebugError:
             return False
         if "{" not in kind:
-            return kind.rstrip().endswith(("*", "&", ")")) or not FLOATING.search(kind)
+            pointer = kind.rstrip().endswith(("*", "&")) or "(*" in kind
+            return pointer or not FLOATING.search(kind)
         if kind.startswith("enum") or int(size) > 16:  # the big ones come through memory
             return True
         fields = [one for one in kind.splitlines() if one.rstrip().endswith(";")]
+        if BASES.search(kind.split("{")[0]) or not fields:  # what it inherits is not listed
+            return False
         return all("*" in one or "&" in one or WHOLE.match(one) for one in fields)
 
     @staticmethod

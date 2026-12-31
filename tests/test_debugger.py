@@ -204,6 +204,22 @@ async def test_floating_point_registers_are_not_made_up(app, optimized):
         await server.debug_break(function, remove=True)
 
 
+@pytest.mark.parametrize("function", ["empty", "longer", "wide"])
+async def test_returned_values_that_only_look_whole(app, values, function):
+    await app(program=values).attach()
+    await server.debug_break(function)
+    await server.debug_continue()
+    assert (await server.debug_step("out"))["returned"].startswith("unknown")
+
+
+async def test_a_crash_with_a_broken_stack_is_told(app, optimized):
+    await app(CRASHES, program=optimized).attach()
+    found = await server.debug_continue()
+    assert "crashed with SIG" in found["why"] and found["stack"][0].startswith("#0 main")
+    assert (await server.debug_state())["why"] == found["why"]
+    assert await server.debug_print("$rsp") == "0x10"
+
+
 async def test_callers_that_cannot_be_reached_without_the_registers(app, values, monkeypatch):
     """A prologue that realigns the stack may leave the only way to the caller in r10."""
     await app(program=values).attach()

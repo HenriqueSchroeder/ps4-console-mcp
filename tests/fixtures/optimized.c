@@ -36,8 +36,10 @@ __attribute__((noipa)) void turn(int count) {
   g_seen = scaled(4) + point(4).x + pair(3).second;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
   for (int count = 0;; count++) {
+    if (count == 100 && argc > 1 && argv[1][0] == '1')
+      __asm__ volatile("mov $0x10, %rsp\n\tpush %rax");
     turn(count);
     usleep(2000);
   }
