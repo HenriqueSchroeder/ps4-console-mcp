@@ -40,7 +40,7 @@ GDB_SILENT = 3.0
 SAME_SIZE = {1: "signed char", 2: "short", 4: "int", 8: "long"}
 INNER = re.compile(r"\{([^{}]*)\}\s*([^;{}\s][^;{}]*)?;")
 BASES = re.compile(r"(?<!:):(?!:)")
-BIT_FIELD = re.compile(r"(\w+) : [0-9]+;")
+MEMBER = re.compile(r"(\w+)(?:\[[0-9]+\])*( : [0-9]+)?;")
 FIELD = re.compile(r"(.+)(?:\.|->)\s*(\w+)")
 FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
@@ -117,8 +117,8 @@ def location(text: object) -> str:
     return f"--function {quote(text)}"
 
 
-def read_class(text: str) -> tuple[set[str], list[str]]:
-    """Bit-fields and base classes, from what gdb's ptype shows."""
+def read_class(text: str) -> tuple[dict[str, bool], list[str]]:
+    """Fields, with whether each is a bit-field, and base classes, from what gdb's ptype shows."""
     head, _, body = text.partition("{")
     while inner := INNER.search(body):  # the fields of one without a name belong to the outer
         kept = "" if inner[2] else inner[1]
@@ -133,7 +133,8 @@ def read_class(text: str) -> tuple[set[str], list[str]]:
     names = [
         re.sub(r"\b(?:virtual|public|protected|private)\b", "", base).strip() for base in bases
     ]
-    return set(BIT_FIELD.findall(body)), [name for name in names if name]
+    fields = {name: bool(bits) for name, bits in MEMBER.findall(body)}
+    return fields, [name for name in names if name]
 
 
 def _cut(text: str, size: int = MAX_VALUE) -> str:
@@ -615,14 +616,15 @@ class Debugger:
         return False
 
     async def _has_bit_field(self, session: Session, where: str, owner: str, name: str) -> bool:
-        """`owner`, a value or a type, or one of the classes it comes from."""
-        shown = await session.gdb.console(f"ptype {owner}", where)
-        bit_fields, bases = read_class(shown)
-        if name in bit_fields:
-            return True
+        """`owner`, a value or a type, or the nearest of the classes it comes from."""
+        fields, bases = read_class(await session.gdb.console(f"ptype {owner}", where))
+        if name in fields:
+            return fields[name]
         for base in bases:
-            if await self._has_bit_field(session, where, base, name):
-                return True
+            with contextlib.suppress(DebugError):  # one that cannot be named
+                # Said to be a type, as a variable may have the same name.
+                if await self._has_bit_field(session, where, f"struct {base}", name):
+                    return True
         return False
 
     async def _insert_watch(

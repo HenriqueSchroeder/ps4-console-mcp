@@ -660,17 +660,12 @@ async def test_bit_fields_of_a_class_are_told_from_the_rest(app, values):
     await app(program=values).attach()
     await server.debug_break(f"values.cpp:{line('method', VALUES)}")
     await server.debug_continue()
-    for name in ("own", "this->own", "inherited", "g_child.inherited", "this->part", "inner.count"):
+    own = ("own", "this->own", "this->hidden", "this->part", "inner.count")
+    for name in (*own, "inherited", "g_child.inherited", "Base.inherited"):
         with pytest.raises(ToolError, match="bit-field"):
             await server.debug_watch(name)
-    for name in (
-        "count",
-        "g_child.count",
-        "g_child.reference",
-        "whole_turns",
-        "this->whole",
-        "beside",
-    ):
+    own = ("count", "whole_turns", "hidden", "this->whole", "beside")
+    for name in (*own, "g_child.count", "g_child.reference", "Base.plain", "g_covers.inherited"):
         await server.debug_watch(name)
         await server.debug_watch(name, remove=True)
 
@@ -690,8 +685,9 @@ def test_class_as_gdb_shows_it():
     A(int);
 }
 """
-    assert debugger.read_class(shown) == ({"one", "three"}, ["B", "ns::C<int, D<3> >"])
-    assert debugger.read_class("type = int\n") == (set(), [])
+    fields = {"one": True, "three": True, "five": False}
+    assert debugger.read_class(shown) == (fields, ["B", "ns::C<int, D<3> >"])
+    assert debugger.read_class("type = int\n") == ({}, [])
 
 
 async def test_watching_again_moves_to_the_new_address(app, values):

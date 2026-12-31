@@ -39,6 +39,20 @@ struct Child : Base, private Other<int, long> {
   }
 };
 
+namespace {
+struct Nameless {
+  int far = 0;
+};
+}  // namespace
+
+struct Again : Nameless, Base {
+  int plain = 0;
+};
+
+struct Covers : Base {
+  int inherited = 0;
+};
+
 struct Record {
   long hits;
 };
@@ -53,6 +67,8 @@ Record g_records[2];
 int g_array[2];
 int g_unused[2];
 Child g_child(g_array[1]);
+Covers g_covers;
+Again Base;  // called like a class
 Flags g_zeros;
 
 template <typename T>
@@ -83,6 +99,7 @@ __attribute__((noinline)) void turn(int count) {
   bump(&g_records[count % 2]);
   shadow(1);
   g_child.method();
+  Base.plain++;
   g_mode = count % 2 ? BUSY : IDLE;
   twin(count);
   twin(static_cast<long>(count));
