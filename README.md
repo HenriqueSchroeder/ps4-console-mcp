@@ -3,7 +3,7 @@
 [![ci](https://github.com/HenriqueSchroeder/ps4-console-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HenriqueSchroeder/ps4-console-mcp/actions/workflows/ci.yml)
 
 Lets an AI agent see and drive a real PS4: it looks at the screen, presses buttons, reads the
-kernel log and uploads pkgs. Made for testing homebrew, and good for anything you would
+kernel log, uploads pkgs and debugs your homebrew line by line. Made for testing homebrew, and good for anything you would
 otherwise do with a controller in one hand and a terminal in the other.
 
 ![Asked whether the PS4 keeps the jailbreak in rest mode, the agent checks the status, walks through the settings and reads the answer on the screen](docs/demo.gif)
@@ -21,6 +21,7 @@ Desktop, Cursor and any other MCP client.
 | Computer | Linux, on the same network as the PS4, with [uv](https://docs.astral.sh/uv/getting-started/installation/) and git. macOS is untested; Windows is not supported |
 | Screen and buttons | Remote Play enabled on the PS4 |
 | Logs, files and pkgs | [GoldHEN](https://github.com/GoldHEN/GoldHEN) loaded on the PS4, with FTP and klog on |
+| Debugging your homebrew | GoldHEN's BinLoader on, `gdb` on the computer, and the `.elf` of the installed build, made with `-g` |
 
 ## Install
 
@@ -84,6 +85,8 @@ With GoldHEN loaded:
 
 > Send build/myapp.pkg to the PS4 and install it.
 
+> My app shows the wrong total on the PS4. Debug it with build/myapp.elf and find who writes to it.
+
 ### Accounts
 
 The default fits GoldHEN's offline accounts. For a user signed in to PSN, pass its account id in
@@ -106,6 +109,17 @@ base64: `setup --account-id ...`. That path has not been tested.
 | `list_apps` | Title ids of what is installed |
 | `push_pkg` | Uploads a pkg to `/data/pkg` |
 
+To debug homebrew of your own ([how](#debugging)):
+
+| Tool | What it does |
+|---|---|
+| `debug_load` | Loads the debugger on the console, once per boot |
+| `debug_attach`, `debug_detach` | Starts on the open app, and lets it go |
+| `debug_break`, `debug_watch` | Stops at a function or line, or when a variable changes |
+| `debug_continue`, `debug_wait`, `debug_pause` | Runs, waits for the next stop, or asks for one |
+| `debug_step` | One line: into, over or out |
+| `debug_state`, `debug_print` | Call stack, threads, variables and expressions |
+
 Three prompts chain them: `diagnose`, `install_pkg` and `test_app`.
 
 `press` takes a list of steps:
@@ -122,8 +136,25 @@ Three prompts chain them: `diagnose`, `install_pkg` and `test_app`.
 | Opening homebrew | no | yes |
 | `klog*`, `crash_report` | no | yes, with klog on |
 | `list_files`, `read_file`, `list_apps`, `push_pkg` | no | yes, with FTP on |
+| `debug_*` | no | yes, with BinLoader on |
 
 The agent reads this from `status`, and can wait for you to load it with `wait_console`.
+
+## Debugging
+
+The agent stops your app at a line, reads variables and the call stack, and catches a crash as it
+happens. It uses [ps4debug-NG](https://github.com/Pharaoh2k/ps4debug-NG) on the console and `gdb`
+on the computer.
+
+- **Build with `-g`** and keep the `.elf` of each pkg: it has to be the one of the installed build.
+- **Loading it opens port 744, without a password.** Until the console restarts, anyone on your
+  network can control it. The agent is told to ask you first; do it only on a network you trust.
+- **The console connects back** to TCP port 7550 of the computer. If a firewall blocks it, the
+  error shows the rule to add; nothing changes your firewall for you.
+- **The app freezes while stopped.** It is let go on `debug_detach`, after 2 minutes without a debug
+  call, and when anything on the computer fails.
+- It only reads: memory and registers are never changed.
+- It can only pause where the app passes: `debug_attach` asks for a function that runs all the time.
 
 ## Commands
 
@@ -137,7 +168,7 @@ ps4-console-mcp stop           # stop the background daemon
 
 To update: `uv tool upgrade ps4-console-mcp`. To remove: `ps4-console-mcp stop`,
 `claude mcp remove --scope user ps4`, `uv tool uninstall ps4-console-mcp`, and delete
-`~/.config/ps4-console-mcp`, which holds the pairing keys.
+`~/.cache/ps4-console-mcp` and `~/.config/ps4-console-mcp`, which holds the pairing keys.
 
 ## Turning it off and on
 
@@ -159,7 +190,7 @@ Staying connected also lets the console download updates. To keep your firmware,
   works. The session ends when the agent calls `release`, or after 2 minutes idle.
 - **The agent can press anything you can**, including *Delete* and *Buy*. The server tells it to
   ask first, but that is an instruction, not a lock: keep your client's approval on for `press`,
-  `rest_mode` and `push_pkg` until you trust it.
+  `rest_mode`, `push_pkg` and `debug_load` until you trust it.
 - **What is on the screen goes to your AI provider**: user names, messages, whatever is there.
 
 ## What has been tested
@@ -167,7 +198,7 @@ Staying connected also lets the console download updates. To keep your firmware,
 | Where | What |
 |---|---|
 | On one real PS4, with and without GoldHEN loaded | Screen, buttons, stick, rest and wake, kernel log, files, uploading a pkg, opening an app |
-| Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` on a crash as it happens |
+| Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` on a crash as it happens, the `debug_*` tools (the debugger itself was tried by hand on the real one) |
 | Not yet | Installing a pkg to the end, PSN accounts, consoles that never had GoldHEN |
 
 If you try one of these, or another firmware,

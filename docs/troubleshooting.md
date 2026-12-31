@@ -14,6 +14,11 @@ Start with `ps4-console-mcp doctor`.
 | `the console did not sign the user in` | The console is on but nobody chose a user, or chose another one. On the console, enter the user it was paired with. |
 | `no FTP on <address>:2121` | Load GoldHEN and enable its FTP server. |
 | `the console went silent` | It crashed, turned off or left the network. The next call opens a new session once it is back. |
+| `the debugger is not loaded on the console` | It goes away when the console restarts: ask the agent for `debug_load`. |
+| `GoldHEN's BinLoader did not take the debugger` | Enable BinLoader in GoldHEN's menu; if it is on, turn it off and on again. |
+| `the console could not connect back to ...:7550` | A firewall on the computer: add the rule in the message. The console's address may change, and the rule with it. |
+| `the open app was not built from this elf` | Install the pkg of the same build, or point to the `.elf` that was kept with the installed one. |
+| `the app did not get to ...` | Pick a function that runs all the time, like the one that draws a frame. |
 | klog is empty | Enable klog in GoldHEN. For `printf` output of apps, also enable its TTY redirect. |
 
 The daemon's own log is in `journalctl --user -u ps4-console-mcp`, or in
@@ -24,6 +29,8 @@ The daemon's own log is in `journalctl --user -u ps4-console-mcp`, or in
 | Path | Contents |
 |---|---|
 | `~/.config/ps4-console-mcp/config.json` | Address of the console |
+| `~/.config/ps4-console-mcp/debug-session.json` | Only while debugging: which app to let go if the session is cut |
+| `~/.cache/ps4-console-mcp/` | The debugger downloaded from its release and, while debugging, a copy of the program |
 | `~/.config/ps4-console-mcp/registration.json` | Pairing keys, mode 0600. Anyone with this file can control the console from your network. |
 
 To undo a pairing, delete that folder and remove the device on the console, in *Settings → Remote
