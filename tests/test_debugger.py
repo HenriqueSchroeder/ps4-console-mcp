@@ -4,8 +4,13 @@ import asyncio
 import hashlib
 import json
 import os
+import resource
 import shutil
+import signal
+import struct
 import subprocess
+import time
+import tracemalloc
 
 import pytest
 from conftest import (
@@ -14,6 +19,7 @@ from conftest import (
     LATE_THREAD,
     QUIET_SIGNALS,
     SIGNALS,
+    VALUES,
     compile_debuggee,
     line,
     needs_gdb,
@@ -59,7 +65,7 @@ async def app(daemon, program):
     """Call it with a mode of the program."""
     started = []
 
-    def begin(mode: str = "0") -> App:
+    def begin(mode: str = "0", program=program) -> App:
         fake = FakePs4Debug([str(program), mode]).start()
         started.append(fake)
         daemon.debugger.port, daemon.debugger.event_port = fake.port, 0
@@ -157,6 +163,8 @@ async def test_what_cannot_be_watched(app):
         await server.debug_watch("g_counter")
     with pytest.raises(ToolError, match="pick one field"):
         await server.debug_watch("*(int *)((char *)&g_counter + 1)")
+    with pytest.raises(ToolError, match="Cannot access memory"):
+        await server.debug_watch("*(int *)0")
     with pytest.raises(ToolError, match="not located in memory"):
         await server.debug_watch("$rax")
     for name in ("g_other", "g_late", "g_mode"):
@@ -218,7 +226,15 @@ async def test_a_crash_is_caught_and_only_inspected(app):
         with pytest.raises(ToolError, match="cannot go on"):
             await refused
     await server.debug_detach()
-    await until(lambda: app.fake.poll() is not None or not os.path.exists(f"/proc/{app.fake.pid}"))
+
+    def dying() -> bool:
+        """Saving the core dump may take long."""
+        if app.fake.poll() is not None:
+            return True
+        with open(f"/proc/{app.fake.pid}/status") as status:
+            return "CoreDumping:\t1" in status.read()
+
+    await until(dying)
 
 
 @pytest.mark.parametrize("mode,name", [(SIGNALS, "SIGUSR1"), (QUIET_SIGNALS, "SIGURG")])
@@ -250,6 +266,7 @@ async def test_a_step_that_was_refused_says_why(app, monkeypatch):
         patch.setattr(target, "resume", refuse)
         with pytest.raises(ToolError, match="in a system call"):
             await server.debug_step("over")
+        assert "could not go on: this thread is in" in (await server.debug_state())["why"]
     assert (await server.debug_step("over"))["why"] == "step done"
 
 
@@ -258,7 +275,7 @@ async def test_a_breakpoint_that_cannot_be_placed_says_why(app):
     await app.attach()
     app.daemon.debugger.session.target.breakpoints = set(range(100))  # no room left
     await server.debug_break("twice")
-    with pytest.raises(ToolError, match="[Cc]annot insert breakpoint"):
+    with pytest.raises(ToolError, match=r"annot insert breakpoint.*break twice: remove it"):
         await server.debug_continue()
     app.daemon.debugger.session.target.breakpoints = set()
     assert (await server.debug_continue())["why"] == "breakpoint at twice"
@@ -350,8 +367,7 @@ async def left_behind(app) -> Client:
     """A session whose computer vanished: its sockets are open, and nobody is there."""
     client = await Client.connect("127.0.0.1", app.fake.port)
     await client.attach(app.fake.pid, 0)
-    left = {"host": "127.0.0.1", "pid": app.fake.pid}
-    config.debug_session_path().write_text(json.dumps(left))
+    config.debug_session_path().write_text(json.dumps({"pid": app.fake.pid}))
     return client
 
 
@@ -373,14 +389,14 @@ async def test_lost_session_is_closed_once_the_console_answers(app, monkeypatch)
 
     with monkeypatch.context() as patch:
         patch.setattr(Client, "connect", silent)
-        config.debug_session_path().write_text(json.dumps({"host": "127.0.0.1", "pid": 1}))
+        config.debug_session_path().write_text(json.dumps({"pid": 1}))
         await until(lambda: len(tries) > 1)
         assert config.debug_session_path().exists()
     assert Client.connect == connect
     await until(lambda: not config.debug_session_path().exists())
 
 
-@pytest.mark.parametrize("left", ["", "[]", "{}", '{"host": "a b", "pid": 1}', '{"host": "a"}'])
+@pytest.mark.parametrize("left", ["", "[]", "{}", '{"pid": "x"}', '{"pid": 1e999}'])
 async def test_damaged_record_of_a_session_is_dropped(app, left):
     app()
     config.debug_session_path().write_text(left)
@@ -434,7 +450,229 @@ async def test_abandoned_command_is_not_done_by_half(app):
     assert (await server.debug_state())["breakpoints"] == ["watch g_counter.turns"]
 
 
+async def silent(host, port):
+    raise DebugError("no answer")
+
+
+async def test_failed_attach_keeps_the_record_of_a_frozen_app(app, monkeypatch):
+    app = app()
+    with monkeypatch.context() as patch:
+        patch.setattr(Client, "connect", silent)
+        config.debug_session_path().write_text(json.dumps({"pid": app.fake.pid}))
+        for elf in (str(app.program), "/none"):
+            with pytest.raises(ToolError, match="may still be frozen"):
+                await server.debug_attach(elf, "turn")
+        assert config.debug_session_path().exists()
+    assert (await app.attach())["state"] == "stopped"
+
+
+async def test_app_is_let_go_when_gdb_hangs(app, monkeypatch):
+    app = app()
+    await app.attach()
+    await server.debug_break("twice")
+    session = app.daemon.debugger.session
+    session.gdb._process.send_signal(signal.SIGSTOP)
+    session.gdb.stopped.clear()  # it was told to run, and never said anything else
+    session.last_use = session.target.stopped_at = time.monotonic() - 10
+    with pytest.raises(ToolError, match="gdb does not answer"):
+        await server.debug_wait(timeout=1)
+    monkeypatch.setattr(debugger, "IDLE_STOPPED", 0.4)
+    await app.assert_free()
+
+
+async def test_app_that_never_goes_on_is_let_go(app, monkeypatch):
+    app = app()
+    await app.attach()
+    await server.debug_break("twice")
+    await server.debug_continue()
+
+    async def refuse(step=None):
+        raise DebugError("this thread is in a system call")
+
+    monkeypatch.setattr(app.daemon.debugger.session.target, "resume", refuse)
+    whys = []
+    for _ in range(6):
+        try:
+            whys.append((await server.debug_continue(timeout=5))["why"])
+            break
+        except ToolError as error:
+            whys.append(str(error))
+    assert "could not go on (this thread is in a system call), so it was let go" in whys[-1]
+    await app.assert_free()
+
+
+async def test_unconfirmed_detach_is_told(app, monkeypatch):
+    app = app()
+    await app.attach()
+
+    async def lost(self):
+        raise ps4debug.SessionLost("no answer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Client, "connect", silent)
+        patch.setattr(Client, "detach", lost)
+        assert "did not confirm" in await server.debug_detach()
+        assert config.debug_session_path().exists()
+    app.daemon.debugger._recover_at = 0
+    await until(lambda: not config.debug_session_path().exists())
+
+
+async def test_unexpected_error_does_not_stop_the_watch_over_the_app(app, monkeypatch):
+    app = app()
+    await app.attach()
+    failures = []
+
+    def fail(self, now):
+        failures.append(now)
+        raise RuntimeError("surprise")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(debugger.Debugger, "_forgotten", fail)
+        await until(lambda: len(failures) > 1)
+    monkeypatch.setattr(debugger, "IDLE_STOPPED", 0.4)
+    await app.assert_free()
+
+
+async def test_attach_that_cannot_show_the_stop_lets_the_app_go(app, monkeypatch):
+    app = app()
+
+    async def fail(*_):
+        raise DebugError("surprise")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(debugger.Debugger, "_describe", fail)
+        with pytest.raises(ToolError, match="surprise"):
+            await app.attach()
+    await app.assert_free()
+    assert (await app.attach())["state"] == "stopped"
+
+
+async def test_queued_attach_does_not_delay_the_end(app):
+    app = app()
+    request = {"cmd": "debug_attach", "elf": str(app.program), "stop_at": "crash", "timeout": 30}
+    calls = [asyncio.create_task(protocol.call(request, autostart=False)) for _ in range(3)]
+    await until(lambda: app.fake.debugging)
+    app.daemon.stopping.set()
+    await until(lambda: not app.fake.debugging)
+    await until(lambda: not app.daemon.debugger.active)
+    await asyncio.gather(*calls, return_exceptions=True)
+
+
+async def test_failing_to_clean_up_still_ends_the_session(app, monkeypatch):
+    app = app()
+    await app.attach()
+
+    def fail(self):
+        raise PermissionError("surprise")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(debugger.Debugger, "_forget", fail)
+        assert await server.debug_detach() == "detached"
+    assert await server.debug_detach() == "nothing was being debugged"
+
+
+# Values and names of C++
+
+
+async def test_innermost_variable_is_the_one_shown(app, values):
+    await app(program=values).attach()
+    await server.debug_break(f"values.cpp:{line('shadow', VALUES)}")
+    assert (await server.debug_continue())["locals"]["value"] == "222"
+
+
+async def test_a_reference_is_watched_where_it_points(app, values):
+    await app(program=values).attach()
+    await server.debug_break("through")
+    before = int((await server.debug_continue())["arguments"]["reference"].split()[-1])
+    assert (await server.debug_watch("reference"))["size"] == 4
+    found = await server.debug_continue()
+    assert found["why"] == f"reference changed from {before} to {before + 1}"
+    assert found["stack"][0].startswith("#0 through")
+
+
+async def test_bit_fields_are_not_watched(app, values):
+    await app(program=values).attach()
+    for name in (
+        "g_flags.low",
+        "g_flags.high",
+        "(&g_flags)->low",
+        "(g_flags.high)",
+        "((&g_zeros)->low)",
+    ):
+        with pytest.raises(ToolError, match="bit-field"):
+            await server.debug_watch(name)
+    assert (await server.debug_watch("g_flags.other"))["size"] == 2
+
+
+async def test_watching_again_moves_to_the_new_address(app, values):
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    await server.debug_continue()
+    first = await server.debug_watch("record->hits")
+    assert (await server.debug_watch("record->hits"))["address"] == first["address"]
+    assert "record->hits changed" in (await server.debug_continue())["why"]
+    assert (await server.debug_continue())["why"] == "breakpoint at bump"
+    second = await server.debug_watch("record->hits")
+    assert second["address"] != first["address"]
+    assert second["breakpoints"] == ["break bump", "watch record->hits"]
+    found = await server.debug_continue()
+    assert "record->hits changed" in found["why"]
+    assert await server.debug_print("&record->hits == (long *) " + second["address"]) == "true"
+
+
+async def test_a_watch_moves_with_every_register_taken(app, values):
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    await server.debug_continue()
+    first = await server.debug_watch("record->hits")
+    await server.debug_watch("g_unused[0]")
+    await server.debug_watch("g_unused[1]")
+    await server.debug_break("bump", remove=True)
+    await server.debug_break("bump")
+    while (await server.debug_continue())["why"] != "breakpoint at bump":
+        pass
+    assert (await server.debug_watch("record->hits"))["address"] != first["address"]
+
+
+async def test_types_without_a_name_are_watched(app, values):
+    await app(program=values).attach()
+    await server.debug_watch("g_mode")
+    assert "g_mode changed from " in (await server.debug_continue())["why"]
+
+
+async def test_place_in_a_template(app, values):
+    app = app(program=values)
+    with pytest.raises(ToolError, match="full signature"):
+        await app.attach(f"values.cpp:{line('twin', VALUES)}")
+    assert (await app.attach("twin<int>"))["stack"][0].startswith("#0 twin<int>")
+
+
 # What it refuses
+
+
+def test_program_with_endless_names_does_not_fill_the_memory():
+    names, count = b"a" * 4_000_000 + b"\0", 400
+    ident = b"\x7fELF\x02\x01"
+    sizes = (64, 56, 0, 64, count, 0)
+    header = struct.pack("<16sHHIQQQI6H", ident, 3, 62, 1, 0, 0, 64, 0, *sizes)
+    offset = 64 + 64 * count
+    section = struct.pack("<IIQQQQ24x", 0, 3, 0, 0, offset, len(names))
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="damaged"):
+            debugger.parse_program(header + section * count + names)
+        assert tracemalloc.get_traced_memory()[1] < 30_000_000
+    finally:
+        tracemalloc.stop()
+
+
+async def test_memory_of_gdb_is_limited():
+    gdb = await Gdb.start()
+    try:
+        soft, hard = resource.prlimit(gdb._process.pid, resource.RLIMIT_DATA)
+        assert soft == hard < 1 << 30
+    finally:
+        await gdb.close()
 
 
 async def test_attach_needs_the_program_that_is_running(app, program, tmp_path):

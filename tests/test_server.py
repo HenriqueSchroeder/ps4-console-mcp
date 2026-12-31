@@ -104,6 +104,17 @@ async def test_status_warns_about_the_open_debugger(daemon, monkeypatch):
     assert any("no password" in hint for hint in found["hints"])
 
 
+async def test_status_sees_the_debugger_without_ftp_and_klog(daemon, monkeypatch):
+    async def port_open(host, port):
+        return port in (9295, ps4debug.PORT)
+
+    monkeypatch.setattr(server, "port_open", port_open)
+    async with running(daemon):
+        found = await server.status()
+    assert found["jailbreak"] == "not detected" and "debug_attach" in found["available"]
+    assert any("no password" in hint for hint in found["hints"])
+
+
 async def test_unconfigured():
     with pytest.raises(ToolError, match="setup"):
         await server.status()
