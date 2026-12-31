@@ -18,6 +18,7 @@ from conftest import (
     CRASHES,
     EXITS,
     LATE_THREAD,
+    OPTIMIZED,
     QUIET_SIGNALS,
     SIGNALS,
     VALUES,
@@ -157,6 +158,101 @@ async def test_a_watched_variable(app):
     assert new > old and found["stack"][0].startswith("#0 turn")
     assert (await server.debug_watch("counter->total", remove=True))["breakpoints"] == []
     assert (await server.debug_continue(timeout=1)) == {"state": "running"}
+
+
+async def test_registers_that_a_call_may_have_changed(app, values):
+    """clang says that an argument is in one during the call, and gdb showed what was there."""
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    await server.debug_continue()
+    for name in ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"):
+        await server.debug_print(f"${name}")
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_print(f"${name}", frame=1)
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_watch(f"*(int*)${name}", frame=1)
+    for name in ("rip", "rsp", "rbp", "rbx", "r12", "r13", "r14", "r15"):
+        await server.debug_print(f"${name}", frame=1)
+    count = int(await server.debug_print("count", frame=1))
+    assert (await server.debug_state(frame=1))["arguments"] == {"count": str(count)}
+    found = await server.debug_step("out")
+    assert found["stack"][0].startswith("#0 turn")
+    await server.debug_print("$rdi")
+
+
+async def test_functions_that_ended_in_a_jump_share_no_registers(app, optimized):
+    """gdb rebuilds the frames of tail calls, on top of the same stack pointer."""
+    await app(program=optimized).attach()
+    await server.debug_break(f"optimized.c:{line('clobbered', OPTIMIZED)}")
+    found = await server.debug_continue()
+    assert [one.split()[1] for one in found["stack"]][:4] == ["clobber", "tail2", "tail1", "turn"]
+    for frame in (1, 2, 3):
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_print("$rdi", frame=frame)
+
+
+async def test_floating_point_registers_are_not_made_up(app, optimized):
+    await app(program=optimized).attach()
+    for function, returned in (("scaled", "unknown"), ("point", "unknown"), ("pair", "{first = 3")):
+        await server.debug_break(function)
+        await server.debug_continue()
+        if function == "scaled":
+            with pytest.raises(ToolError, match="floating-point register"):
+                await server.debug_print("value")
+        found = await server.debug_step("out")
+        assert found["returned"].startswith(returned)
+        await server.debug_break(function, remove=True)
+
+
+@pytest.mark.parametrize("function", ["empty", "longer", "wide"])
+async def test_returned_values_that_only_look_whole(app, values, function):
+    await app(program=values).attach()
+    await server.debug_break(function)
+    await server.debug_continue()
+    assert (await server.debug_step("out"))["returned"].startswith("unknown")
+
+
+async def test_a_crash_with_a_broken_stack_is_told(app, optimized):
+    await app(CRASHES, program=optimized).attach()
+    found = await server.debug_continue()
+    assert "crashed with SIG" in found["why"] and found["stack"][0].startswith("#0 main")
+    assert (await server.debug_state())["why"] == found["why"]
+    assert await server.debug_print("$rsp") == "0x10"
+
+
+async def test_callers_that_cannot_be_reached_without_the_registers(app, values, monkeypatch):
+    """A prologue that realigns the stack may leave the only way to the caller in r10."""
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    asked = Gdb.command
+
+    async def refuse(self, text):
+        if text.startswith("-stack-list-arguments") and not text.endswith(" 0 0"):
+            raise DebugError("-stack-list-arguments: Not enough frames in stack.")
+        return await asked(self, text)
+
+    monkeypatch.setattr(Gdb, "command", refuse)
+    found = await server.debug_continue()
+    assert found["stack"][0].startswith("#0 bump") and "record=0x" in found["stack"][0]
+    assert found["stack"][1].startswith("#1 turn") and found["stack"][1].endswith("(?=...)")
+
+
+async def test_a_reference_is_printed_with_its_value(app, values):
+    await app(program=values).attach()
+    await server.debug_break("through")
+    await server.debug_continue()
+    address, value = (await server.debug_print("reference")).split(": ")
+    assert address.startswith("@0x") and value == await server.debug_print("g_array[1]")
+
+
+async def test_an_inlined_function_shares_the_registers(app, values):
+    await app(program=values).attach()
+    await server.debug_break(f"values.cpp:{line('inlined', VALUES)}")
+    found = await server.debug_continue()
+    assert [one.split()[1] for one in found["stack"]] == ["inlined", "turn", "main"]
+    assert await server.debug_print("$rdi", frame=1) == await server.debug_print("$rdi")
+    with pytest.raises(ToolError, match="not available in this frame"):
+        await server.debug_print("$rdi", frame=2)
 
 
 async def test_what_cannot_be_watched(app):

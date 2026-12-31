@@ -2,8 +2,9 @@
 
 It speaks the same protocol on top of ptrace and keeps what is awkward in the original: the
 instruction under a breakpoint has already run when it is reported, handlers that fail hang up,
-unmapped memory reads as zeros, the events of other threads are lost during a step, and there is
-no pause. Checked against the source of the payload, not against its documentation.
+unmapped memory reads as zeros, `trapno` and `err` are garbage, the events of other threads are
+lost during a step, and there is no pause. Checked against the source of the payload, not against
+its documentation, and against the console.
 """
 
 import contextlib
@@ -284,7 +285,8 @@ class FakePs4Debug:
 
     @staticmethod
     def _pack(regs: dict[str, int]) -> bytes:
-        small = (0, regs["fs"], regs["gs"], 0, regs["es"], regs["ds"])
+        garbage = struct.unpack("<2I", os.urandom(8))
+        small = (garbage[0], regs["fs"], regs["gs"], garbage[1], regs["es"], regs["ds"])
         last = (regs[name] for name in ("rip", "cs", "eflags", "rsp", "ss"))
         return struct.pack("<15QIHHIHH5Q", *(regs[name] for name in WIDE), *small, *last)
 

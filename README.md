@@ -197,9 +197,9 @@ Staying connected also lets the console download updates. To keep your firmware,
 
 | Where | What |
 |---|---|
-| On one real PS4, with and without GoldHEN loaded | Screen, buttons, stick, rest and wake, kernel log, files, uploading a pkg, opening an app |
-| Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` on a crash as it happens, the `debug_*` tools (the debugger itself was tried by hand on the real one) |
-| Not yet | Installing a pkg to the end, PSN accounts, consoles that never had GoldHEN |
+| On one real PS4, with and without GoldHEN loaded | Screen, buttons, stick, rest and wake, kernel log, files, uploading and installing a pkg, opening an app, debugging it: breakpoints, watched variables, steps |
+| Only against a simulated console | Pairing with the PIN (the real one reused an older pairing), `crash_report` and the `debug_*` tools on a crash as it happens, `debug_load` |
+| Not yet | PSN accounts, consoles that never had GoldHEN |
 
 If you try one of these, or another firmware,
 [tell us how it went](https://github.com/HenriqueSchroeder/ps4-console-mcp/issues).

@@ -71,6 +71,19 @@ Covers g_covers;
 Again Base;  // called like a class
 Flags g_zeros;
 
+struct Real {
+  float real;
+};
+struct Empty : Real {};
+struct Longer : Real {
+  int whole;
+};
+typedef long long Wide __attribute__((vector_size(16)));
+
+__attribute__((noinline)) Empty empty() { return {}; }
+__attribute__((noinline)) Longer longer() { return {}; }
+__attribute__((noinline)) Wide wide() { return Wide{1, 2}; }
+
 template <typename T>
 __attribute__((noinline)) T twin(T value) {
   return value + 1;  // twin
@@ -94,7 +107,13 @@ __attribute__((noinline)) int shadow(int start) {
   return value;
 }
 
+__attribute__((always_inline)) inline void inlined(int amount) {
+  g_unused[0] = amount;
+  g_unused[1] = amount;  // inlined
+}
+
 __attribute__((noinline)) void turn(int count) {
+  inlined(count);
   through(g_array[1]);
   bump(&g_records[count % 2]);
   shadow(1);
@@ -103,6 +122,9 @@ __attribute__((noinline)) void turn(int count) {
   g_mode = count % 2 ? BUSY : IDLE;
   twin(count);
   twin(static_cast<long>(count));
+  empty();
+  longer();
+  wide();
 }
 
 int main() {

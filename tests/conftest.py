@@ -22,6 +22,7 @@ KEYS = Registration(REGIST_KEY, RP_KEY)
 CLOSED_PORT = 9  # discard: refused on localhost
 DEBUGGEE = Path(__file__).parent / "fixtures" / "debuggee.c"
 VALUES = DEBUGGEE.with_name("values.cpp")
+OPTIMIZED = DEBUGGEE.with_name("optimized.c")
 CRASHES, EXITS, SIGNALS, LATE_THREAD, QUIET_SIGNALS = "1", "2", "3", "4", "5"
 
 needs_gdb = pytest.mark.skipif(
@@ -46,6 +47,14 @@ def values(tmp_path_factory) -> Path:
     path = tmp_path_factory.mktemp("values") / "values"
     flags = "-g -O0 -fPIE -pie -fcf-protection=none".split()
     subprocess.run(["g++", *flags, "-o", path, VALUES], check=True)
+    return path
+
+
+@pytest.fixture(scope="session")
+def optimized(tmp_path_factory) -> Path:
+    path = tmp_path_factory.mktemp("optimized") / "optimized"
+    flags = "-g -O2 -fPIE -pie -fcf-protection=none".split()
+    subprocess.run(["gcc", *flags, "-o", path, OPTIMIZED], check=True)
     return path
 
 
