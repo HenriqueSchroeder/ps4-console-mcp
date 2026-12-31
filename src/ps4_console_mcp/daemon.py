@@ -19,6 +19,7 @@ import regex
 
 from . import __version__, config
 from .console import STILL_BELOW, Console
+from .debugger import Debugger
 from .klog import KlogBuffer, KlogReader, find_crashes
 from .protocol import MAX_REQUEST
 from .screen import check_region, difference
@@ -45,6 +46,17 @@ def _number(request: dict, name: str, default: float | None, low: float, high: f
     if isinstance(value, bool) or not isinstance(value, int | float) or not low <= value <= high:
         raise ValueError(f"{name} must be a number from {low:g} to {high:g}")
     return value
+
+
+def _flag(request: dict, name: str) -> bool:
+    if not isinstance(value := request.get(name, False), bool):
+        raise ValueError(f"{name} must be true or false")
+    return value
+
+
+def _frame(request: dict) -> tuple[int | None, int]:
+    thread = _number(request, "thread", None, 1, 100_000)
+    return thread and int(thread), int(_number(request, "frame", 0, 0, 99))
 
 
 def _pattern(request: dict, name: str, required: bool = False) -> str | None:
@@ -82,6 +94,7 @@ class Daemon:
         self.klog = KlogBuffer()
         port = {"port": klog_port} if klog_port else {}
         self.klog_reader = KlogReader(console.host, self.klog, **port)
+        self.debugger = Debugger(console.host)
         self._commands = {
             "status": self._status,
             "do": self._do,
@@ -94,6 +107,17 @@ class Daemon:
             "asleep": self._asleep,
             "klog_wait": self._klog_wait,
             "stop": self._stop,
+            "debug_load": self._debug_load,
+            "debug_attach": self._debug_attach,
+            "debug_break": self._debug_break,
+            "debug_watch": self._debug_watch,
+            "debug_continue": self._debug_continue,
+            "debug_step": self._debug_step,
+            "debug_wait": self._debug_wait,
+            "debug_pause": self._debug_pause,
+            "debug_state": self._debug_state,
+            "debug_print": self._debug_print,
+            "debug_detach": self._debug_detach,
         }
 
     async def handle(self, request: object) -> dict:
@@ -179,6 +203,7 @@ class Daemon:
     async def _rest_mode(self, _request: dict) -> dict:
         async with self.lock:
             await self._connect()
+            await self.debugger.detach("the console went to rest")
             return {"confirmed": await self.console.standby()}
 
     # Commands that do not touch the session
@@ -191,6 +216,7 @@ class Daemon:
             "session": "open" if self.console.ready else "closed",
             "klog_connected": self.klog_reader.connected,
             "klog_next": self.klog.next_seq,
+            "debugging": self.debugger.session is not None,
         }
 
     async def _klog(self, request: dict) -> dict:
@@ -234,6 +260,44 @@ class Daemon:
     async def _stop(self, _request: dict) -> dict:
         return {"stopping": True}  # _on_client stops once the answer is out
 
+    # Debugger: has its own lock, so that a button can be pressed while a breakpoint is awaited
+
+    async def _debug_load(self, _request: dict) -> dict:
+        return {"loaded_now": await self.debugger.load()}
+
+    async def _debug_attach(self, request: dict) -> dict:
+        timeout = _number(request, "timeout", 10, 1, 60)
+        return await self.debugger.attach(request.get("elf"), request.get("stop_at"), timeout)
+
+    async def _debug_break(self, request: dict) -> dict:
+        return await self.debugger.break_at(request.get("location"), _flag(request, "remove"))
+
+    async def _debug_watch(self, request: dict) -> dict:
+        remove = _flag(request, "remove")
+        return await self.debugger.watch(request.get("expression"), *_frame(request), remove)
+
+    async def _debug_continue(self, request: dict) -> dict:
+        return await self.debugger.resume(_number(request, "timeout", 30, 1, MAX_CALL_SECONDS))
+
+    async def _debug_step(self, request: dict) -> dict:
+        timeout = _number(request, "timeout", 30, 1, MAX_CALL_SECONDS)
+        return await self.debugger.step(request.get("kind"), timeout)
+
+    async def _debug_wait(self, request: dict) -> dict:
+        return await self.debugger.wait(_number(request, "timeout", 30, 1, MAX_CALL_SECONDS))
+
+    async def _debug_pause(self, request: dict) -> dict:
+        return await self.debugger.pause(_number(request, "timeout", 10, 1, MAX_CALL_SECONDS))
+
+    async def _debug_state(self, request: dict) -> dict:
+        return await self.debugger.state(*_frame(request))
+
+    async def _debug_print(self, request: dict) -> dict:
+        return await self.debugger.print(request.get("expression"), *_frame(request))
+
+    async def _debug_detach(self, _request: dict) -> dict:
+        return {"ended": await self.debugger.detach()}
+
     # Serving
 
     async def _watch_idle(self) -> None:
@@ -255,7 +319,7 @@ class Daemon:
     def _should_give_way(self, request: object) -> bool:
         """After an upgrade, let the caller start the new code. Never to an older caller, or two
         agents on different versions would keep stopping each other."""
-        if not isinstance(request, dict) or self.lock.locked():
+        if not isinstance(request, dict) or self.lock.locked() or self.debugger.active:
             return False
         return _version(request.get("version")) > _version(__version__)
 
@@ -319,13 +383,15 @@ class Daemon:
             loop.add_signal_handler(sig, self.stopping.set)
         log.info("ready")
         klog_task = asyncio.create_task(self.klog_reader.run(self.stopping))
+        debug_task = asyncio.create_task(self.debugger.run(self.stopping))
         try:
             await self._watch_idle()
         finally:
+            self.stopping.set()
             server.close()
             sock.unlink(missing_ok=True)
             released = self.console.release()
-            await klog_task
+            await asyncio.gather(klog_task, debug_task, return_exceptions=True)
         if released:
             await asyncio.sleep(TEARDOWN_GRACE)
         log.info("stopped")
