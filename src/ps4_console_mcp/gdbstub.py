@@ -362,6 +362,8 @@ class GdbServer:
     def __init__(self, target: Target):
         self.target = target
         self.ended = ""  # why the session is over
+        self.released = False  # whether the console confirmed that the app is free
+        self.refusal = ""  # why the last resume did not happen
         self.done = asyncio.Event()
         self._selected = 0
         self._server: asyncio.Server | None = None
@@ -405,6 +407,7 @@ class GdbServer:
         try:
             if why == "detached":
                 await self.target.detach()
+            self.released = not why.startswith("connection lost")
         except DebugError as error:
             # The payload also lets the app go when the connection closes.
             log.warning("detach: %s", error)
@@ -470,6 +473,7 @@ class GdbServer:
             if self.target.running:
                 raise SessionLost(str(error)) from None
             log.info("resume: %s", error)
+            self.refusal = str(error)
             return FAILED
         if self.target.running:
             await self.target.wait()

@@ -80,5 +80,6 @@ int main(int argc, char** argv) {
       late_started();
     }
     if (g_mode == 3 && turns > 0) raise(SIGUSR1);
+    if (g_mode == 5 && turns > 0) raise(SIGURG);
   }
 }

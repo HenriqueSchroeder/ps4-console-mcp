@@ -33,7 +33,13 @@ WIDE = "r15 r14 r13 r12 r11 r10 r9 r8 rdi rsi rbp rbx rdx rcx rax".split()
 SUCCESS, ERROR, ALREADY = 0x80000000, 0xF0000001, 0xF0000004
 BRAND = b"ps4debug-NG by Pharaoh2k v1.3.5\x001.2"
 MASK = (1 << 64) - 1
-FREEBSD_SIGNALS = {signal.SIGUSR1: 30, signal.SIGUSR2: 31, signal.SIGBUS: 10, signal.SIGSYS: 12}
+FREEBSD_SIGNALS = {
+    signal.SIGURG: 16,
+    signal.SIGUSR1: 30,
+    signal.SIGUSR2: 31,
+    signal.SIGBUS: 10,
+    signal.SIGSYS: 12,
+}
 
 
 def ptrace(request, thread, address=0, data=0):

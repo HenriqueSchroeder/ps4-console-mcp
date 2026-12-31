@@ -29,6 +29,18 @@ def runtime_dir() -> Path:
     return config_dir() / "run"
 
 
+def cache_dir() -> Path:
+    if override := os.environ.get("PS4_CONSOLE_CACHE_DIR"):
+        return Path(override)
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / NAME
+
+
+def debug_session_path() -> Path:
+    """Not in the runtime dir: it has to survive the computer going down."""
+    return config_dir() / "debug-session.json"
+
+
 def socket_path() -> Path:
     return runtime_dir() / "daemon.sock"
 
