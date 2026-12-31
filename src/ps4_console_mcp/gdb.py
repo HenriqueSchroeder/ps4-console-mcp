@@ -19,10 +19,11 @@ from .ps4debug import DebugError
 
 log = logging.getLogger(__name__)
 
+GONE = "gdb ended. If it ran out of memory, file:line needs less than a name found in many places"
 COMMAND_TIMEOUT = 30.0
 MAX_LINE = 16 * 1024 * 1024
 # A small program file may unpack into gigabytes, and the daemon shares its memory limit.
-MAX_MEMORY = 600 * 1024 * 1024
+MAX_MEMORY = 750 * 1024 * 1024
 MAX_EXPRESSION = 300
 REGISTERS = "|".join([*WIDE, *NARROW, "pc", "sp", "fp"])
 OTHER_VARIABLE = re.compile(rf"\$(?!(?:{REGISTERS})\b)")
@@ -177,7 +178,7 @@ class Gdb:
 
     async def command(self, text: str) -> dict:
         if self._reader.done():
-            raise DebugError("gdb ended")
+            raise DebugError(GONE)
         token = str(next(self._tokens))
         answer = self._waiting[token] = asyncio.get_running_loop().create_future()
         self._messages.clear()
@@ -212,7 +213,7 @@ class Gdb:
         finally:
             for answer in self._waiting.values():
                 if not answer.done():
-                    answer.set_exception(DebugError("gdb ended"))
+                    answer.set_exception(DebugError(GONE))
 
     def _on_line(self, line: str) -> None:
         if line[:1] in ("&", "~"):

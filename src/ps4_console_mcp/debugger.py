@@ -38,6 +38,9 @@ PAUSED = "SIGINT"
 NOT_RESUMED = "0"  # the signal gdb makes up when the bridge refuses
 GDB_SILENT = 3.0
 SAME_SIZE = {1: "signed char", 2: "short", 4: "int", 8: "long"}
+INNER = re.compile(r"\{([^{}]*)\}\s*([^;{}\s][^;{}]*)?;")
+BASES = re.compile(r"(?<!:):(?!:)")
+BIT_FIELD = re.compile(r"(\w+) : [0-9]+;")
 FIELD = re.compile(r"(.+)(?:\.|->)\s*(\w+)")
 FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
@@ -114,6 +117,25 @@ def location(text: object) -> str:
     return f"--function {quote(text)}"
 
 
+def read_class(text: str) -> tuple[set[str], list[str]]:
+    """Bit-fields and base classes, from what gdb's ptype shows."""
+    head, _, body = text.partition("{")
+    while inner := INNER.search(body):  # the fields of one without a name belong to the outer
+        kept = "" if inner[2] else inner[1]
+        body = body[: inner.start()] + kept + body[inner.end() :]
+    bases, depth = [""], 0
+    for char in "".join(BASES.split(head, maxsplit=1)[1:]):
+        depth += (char == "<") - (char == ">")
+        if char == "," and not depth:
+            bases.append("")
+        else:
+            bases[-1] += char
+    names = [
+        re.sub(r"\b(?:virtual|public|protected|private)\b", "", base).strip() for base in bases
+    ]
+    return set(BIT_FIELD.findall(body)), [name for name in names if name]
+
+
 def _cut(text: str, size: int = MAX_VALUE) -> str:
     return text if len(text) <= size else f"{text[:size]}... ({len(text)} characters)"
 
@@ -136,11 +158,18 @@ class Session:
     points: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     why: str = ""  # we ended it
     last_use: float = field(default_factory=time.monotonic)
+    resumed_at: float = 0.0
     closing: asyncio.Task | None = None
 
     @property
     def stopped(self) -> bool:
         return self.gdb.stopped.is_set()
+
+    def running(self) -> dict:
+        since = max(self.target.stopped_at, self.resumed_at)
+        if not self.target.running and time.monotonic() - since > GDB_SILENT:
+            raise DebugError("the app stopped but gdb does not answer: debug_detach")
+        return {"state": "running"}
 
 
 class Debugger:
@@ -185,10 +214,10 @@ class Debugger:
         gdb = client = target = None
         recorded, free = False, True
         try:
-            if not await self._recover():
+            if problem := await self._recover():
                 raise DebugError(
                     "the last session was cut and its app may still be frozen: it is let go as "
-                    "soon as the console answers. Is the console on and on this network?"
+                    f"soon as the console answers. For now: {problem}"
                 )
             program = await asyncio.to_thread(copy_program, elf, copy)
             client = await Client.connect(self.host, self.port)
@@ -294,7 +323,7 @@ class Debugger:
         why = server.ended
         if why == "detached":
             why = session.why or "gdb ended, so the app was let go"
-            if server.refusal and not session.why:
+            if server.gave_up and not session.why:
                 why = f"the app could not go on ({server.refusal}), so it was let go"
         elif server.released:
             why = "the app ended"
@@ -324,36 +353,36 @@ class Debugger:
     def _forget(self) -> None:
         config.debug_session_path().unlink(missing_ok=True)
 
-    async def _recover(self) -> bool:
-        """Lets go of an app that a lost session may have left stopped. False if the console does
-        not answer, and it has to be tried again."""
+    async def _recover(self) -> str:
+        """Lets go of an app that a lost session may have left stopped. Returns what is in the way,
+        if it has to be tried again."""
         try:
             pid = int(json.loads(config.debug_session_path().read_text())["pid"])
         except FileNotFoundError:
-            return True
+            return ""
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             self._forget()
-            return True
+            return ""
         try:
             client = await Client.connect(self.host, self.port)
         except NotLoaded:  # the console restarted, and the app with it
             self._forget()
-            return True
+            return ""
         except DebugError as error:
             log.info("the last session is still to be closed: %s", error)
-            return False
+            return str(error)
         try:
             if pid in [number for _, number in await client.processes()]:
                 await client.detach()
                 log.info("closed the last session")
-        except SessionLost:
-            return False
+        except SessionLost as error:
+            return str(error)
         except DebugError:
             pass  # refused: nothing is attached
         finally:
             client.close()
         self._forget()
-        return True
+        return ""
 
     async def run(self, stopping: asyncio.Event) -> None:
         self._recover_at = 0.0
@@ -423,9 +452,19 @@ class Debugger:
         async with self.lock:
             session = self._stopped()
             try:
-                return await self._whole(work(session))
+                return await self._whole(self._sound(session, work(session)))
             finally:
                 session.last_use = time.monotonic()
+
+    async def _sound(self, session: Session, work):
+        """When the session breaks under a command, says that and not what gdb made of it."""
+        try:
+            return await work
+        except DebugError:
+            if not (session.server.ended or session.target.client.lost):
+                raise
+        await asyncio.wait({session.closing}, timeout=GDB_SILENT)
+        raise DebugError(f"the session is over: {self.ended or 'the connection was lost'}")
 
     async def go(self, command: str, timeout: float) -> dict:
         async with self.lock:
@@ -435,7 +474,9 @@ class Debugger:
                     f"the app crashed with {session.target.fatal} and cannot go on: look around, "
                     "then debug_detach"
                 )
-            await self._whole(session.gdb.run(command))
+            session.server.refusals = 0
+            session.resumed_at = time.monotonic()
+            await self._whole(self._sound(session, session.gdb.run(command)))
         result = await self._until_stop(session, timeout)
         if result["state"] == "stopped" and (error := self._refused(session)):
             raise DebugError(error)
@@ -486,17 +527,14 @@ class Debugger:
             if self.session is not session:
                 return {"state": "ended", "why": self.ended}
             if not session.stopped:
-                target = session.target
-                if not target.running and time.monotonic() - target.stopped_at > GDB_SILENT:
-                    raise DebugError("the app stopped but gdb does not answer: debug_detach")
-                return {"state": "running"}
-            return await self._whole(self._describe(session))
+                return session.running()
+            return await self._whole(self._sound(session, self._describe(session)))
 
     async def state(self, thread: int | None, frame: int) -> dict:
         async with self.lock:
             session = self._current()
             if not session.stopped:
-                return {"state": "running", "breakpoints": self._points(session)}
+                return {**session.running(), "breakpoints": self._points(session)}
 
         async def look(session: Session) -> dict:
             found = await self._describe(session, thread, frame)
@@ -562,18 +600,29 @@ class Debugger:
 
     async def _is_bit_field(self, session: Session, where: str, text: str) -> bool:
         """gdb gives an address even to these: the one of the whole word."""
+        plain = await self._value(session, where, text)
+        # A reference shows its address too, so it never looks the same.
+        if plain[:1] not in "(@" and plain != await self._value(session, where, f"*&({text})"):
+            return True
         while text.startswith("(") and text.endswith(")"):
             text = text[1:-1].strip()
-        if not (match := FIELD.fullmatch(text)):
-            return False
         with contextlib.suppress(DebugError):
-            plain = await self._value(session, where, text)
-            if not plain.startswith("(") and plain != await self._value(
-                session, where, f"*&({text})"
-            ):
+            if match := FIELD.fullmatch(text):
+                return await self._has_bit_field(session, where, match[1], match[2])
+            if text.isidentifier():  # inside a method
+                if await self._value(session, where, f"&({text}) == &(this->{text})") == "true":
+                    return await self._has_bit_field(session, where, "*this", text)
+        return False
+
+    async def _has_bit_field(self, session: Session, where: str, owner: str, name: str) -> bool:
+        """`owner`, a value or a type, or one of the classes it comes from."""
+        shown = await session.gdb.console(f"ptype {owner}", where)
+        bit_fields, bases = read_class(shown)
+        if name in bit_fields:
+            return True
+        for base in bases:
+            if await self._has_bit_field(session, where, base, name):
                 return True
-            owner = await session.gdb.console(f"ptype {match[1]}", where)
-            return bool(re.search(rf"\b{match[2]} : [0-9]+;", owner))
         return False
 
     async def _insert_watch(

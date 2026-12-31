@@ -368,7 +368,8 @@ class GdbServer:
         self.ended = ""  # why the session is over
         self.released = False  # whether the console confirmed that the app is free
         self.refusal = ""  # why a resume did not happen
-        self._refusals = 0  # in a row
+        self.refusals = 0  # in a row
+        self.gave_up = False
         self.done = asyncio.Event()
         self._selected = 0
         self._server: asyncio.Server | None = None
@@ -479,11 +480,12 @@ class GdbServer:
                 raise SessionLost(str(error)) from None
             log.info("resume: %s", error)
             self.refusal = str(error)
-            self._refusals += 1
-            if self._refusals == MAX_REFUSALS:
+            self.refusals += 1
+            if self.refusals == MAX_REFUSALS:
+                self.gave_up = True
                 raise Ended from None
             return FAILED
-        self._refusals = 0
+        self.refusals = 0
         if self.target.running:
             await self.target.wait()
         self._selected = self.target.thread
