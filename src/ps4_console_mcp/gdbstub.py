@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -48,6 +49,7 @@ NARROW = "eflags cs ss ds es fs gs".split()
 FLOATING = [10] * 8 + [4] * 8 + [16] * 16 + [4]
 
 SYSCALL = b"\x0f\x05"
+MAX_REFUSALS = 5  # gdb may insist for ever
 STOP_TIMEOUT = 2.0  # for the last things to happen before letting go
 
 PUSH_POP_NOP = {*range(0x50, 0x60), 0x90}
@@ -75,6 +77,7 @@ class Target:
     def __init__(self, client: Client, pid: int, pause_at: int):
         self.client, self.pid, self.pause_at = client, pid, pause_at
         self.running = True
+        self.stopped_at = 0.0
         self.thread = 0
         self.signal = 0
         self.reason = ""  # as in gdb's stop reply: "swbreak:;", "watch:7f00;"
@@ -128,6 +131,7 @@ class Target:
 
     async def _stopped(self, event: Event) -> None:
         self.running = False
+        self.stopped_at = time.monotonic()
         self.thread, self.signal = event.thread, event.signal
         self.fatal = FATAL.get(event.signal)
         self._regs.clear()
@@ -362,6 +366,10 @@ class GdbServer:
     def __init__(self, target: Target):
         self.target = target
         self.ended = ""  # why the session is over
+        self.released = False  # whether the console confirmed that the app is free
+        self.refusal = ""  # why a resume did not happen
+        self.refusals = 0  # in a row
+        self.gave_up = False
         self.done = asyncio.Event()
         self._selected = 0
         self._server: asyncio.Server | None = None
@@ -405,6 +413,7 @@ class GdbServer:
         try:
             if why == "detached":
                 await self.target.detach()
+            self.released = not why.startswith("connection lost")
         except DebugError as error:
             # The payload also lets the app go when the connection closes.
             log.warning("detach: %s", error)
@@ -470,7 +479,13 @@ class GdbServer:
             if self.target.running:
                 raise SessionLost(str(error)) from None
             log.info("resume: %s", error)
+            self.refusal = str(error)
+            self.refusals += 1
+            if self.refusals == MAX_REFUSALS:
+                self.gave_up = True
+                raise Ended from None
             return FAILED
+        self.refusals = 0
         if self.target.running:
             await self.target.wait()
         self._selected = self.target.thread

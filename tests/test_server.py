@@ -3,7 +3,7 @@ from conftest import running
 from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ps4_console_mcp import ftp, server
+from ps4_console_mcp import ftp, ps4debug, server
 
 
 async def test_tools_and_their_hints():
@@ -21,13 +21,28 @@ async def test_tools_and_their_hints():
         "klog_wait",
         "list_files",
         "read_file",
+        "debug_wait",
+        "debug_state",
+        "debug_print",
     }
     assert {name for name, hints in tools.items() if hints.destructive_hint} == {
         "press",
         "rest_mode",
         "push_pkg",
+        "debug_load",
+        "debug_attach",
+        "debug_break",
+        "debug_watch",
+        "debug_continue",
+        "debug_step",
+        "debug_pause",
     }
-    assert tools.keys() - reading == {"press", "rest_mode", "wake", "push_pkg", "release"}
+    assert {name for name, hints in tools.items() if hints.idempotent_hint} == {
+        "wake",
+        "release",
+        "debug_detach",
+    }
+    assert set(server.DEBUG_TOOLS) == {n for n in tools if n.startswith("debug_")} - {"debug_load"}
 
 
 async def test_prompts():
@@ -71,6 +86,33 @@ async def test_status_tells_what_to_do(daemon, monkeypatch):
     assert result["paired"] and result["console"] == "unreachable"
     (hint,) = result["hints"]
     assert all(word in hint for word in ("`wake`", "address`", "turn it on"))
+
+
+async def test_status_warns_about_the_open_debugger(daemon, monkeypatch):
+    loaded = False
+
+    async def port_open(host, port):
+        return port == ftp.PORT or port == ps4debug.PORT and loaded
+
+    monkeypatch.setattr(server, "port_open", port_open)
+    async with running(daemon):
+        found = await server.status()
+        assert "debug_load" in found["available"] and "debug_attach" not in found["available"]
+        loaded = True
+        found = await server.status()
+    assert "debug_load" not in found["available"] and "debug_attach" in found["available"]
+    assert any("no password" in hint for hint in found["hints"])
+
+
+async def test_status_sees_the_debugger_without_ftp_and_klog(daemon, monkeypatch):
+    async def port_open(host, port):
+        return port in (9295, ps4debug.PORT)
+
+    monkeypatch.setattr(server, "port_open", port_open)
+    async with running(daemon):
+        found = await server.status()
+    assert found["jailbreak"] == "not detected" and "debug_attach" in found["available"]
+    assert any("no password" in hint for hint in found["hints"])
 
 
 async def test_unconfigured():

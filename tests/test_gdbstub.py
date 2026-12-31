@@ -1,39 +1,19 @@
 """The bridge, judged by a real gdb over a real process. See fake_ps4debug.py."""
 
 import asyncio
-import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import until
+from conftest import CRASHES, EXITS, LATE_THREAD, SIGNALS, line, needs_gdb, until
 from fake_ps4debug import FakePs4Debug
 
 from ps4_console_mcp import config, ps4debug
 from ps4_console_mcp.gdbstub import GdbServer, Target
 from ps4_console_mcp.ps4debug import Client, DebugError
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("gdb") and shutil.which("gcc") or os.environ.get("CI")),
-    reason="needs gdb and gcc",
-)
-SOURCE = Path(__file__).parent / "fixtures" / "debuggee.c"
-CRASHES, EXITS, SIGNALS, LATE_THREAD = "1", "2", "3", "4"
-
-
-def line(mark: str) -> int:
-    lines = SOURCE.read_text().splitlines()
-    return next(number for number, text in enumerate(lines, 1) if text.endswith("// " + mark))
-
-
-@pytest.fixture(scope="session")
-def program(tmp_path_factory) -> Path:
-    path = tmp_path_factory.mktemp("debuggee") / "debuggee"
-    flags = "-g -O1 -fno-inline -fPIE -pie -fcf-protection=none -pthread".split()
-    subprocess.run(["gcc", *flags, "-o", path, SOURCE], check=True)
-    return path
+pytestmark = needs_gdb
 
 
 def disassembly(program: Path) -> str:

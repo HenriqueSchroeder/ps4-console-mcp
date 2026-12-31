@@ -62,6 +62,10 @@ class DebugError(Exception):
     pass
 
 
+class NotLoaded(DebugError):
+    """The console answers, but the payload is not there."""
+
+
 class SessionLost(DebugError):
     """The connection is gone, and with it the payload's hold on the app."""
 
@@ -111,6 +115,8 @@ class Client:
     async def connect(cls, host: str, port: int = PORT) -> "Client":
         try:
             streams = await asyncio.wait_for(asyncio.open_connection(host, port), 3)
+        except ConnectionRefusedError:
+            raise NotLoaded("the debugger is not loaded on the console") from None
         except (TimeoutError, OSError) as error:
             raise DebugError(f"the debugger does not answer on port {port}: {error}") from None
         enable_keepalive(streams[1].get_extra_info("socket"))
