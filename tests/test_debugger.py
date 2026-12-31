@@ -1,6 +1,7 @@
 """The debug tools, from the MCP call down to a real gdb and a real process."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ps4_console_mcp import config, debugger, payload, protocol, ps4debug, server
 from ps4_console_mcp.gdb import Gdb, _Parser, check_expression
+from ps4_console_mcp.gdbstub import MAX_REFUSALS
 from ps4_console_mcp.ps4debug import Client, DebugError
 
 pytestmark = needs_gdb
@@ -476,6 +478,8 @@ async def test_app_is_let_go_when_gdb_hangs(app, monkeypatch):
     session.last_use = session.target.stopped_at = time.monotonic() - 10
     with pytest.raises(ToolError, match="gdb does not answer"):
         await server.debug_wait(timeout=1)
+    with pytest.raises(ToolError, match="gdb does not answer"):
+        await server.debug_state()
     monkeypatch.setattr(debugger, "IDLE_STOPPED", 0.4)
     await app.assert_free()
 
@@ -490,15 +494,63 @@ async def test_app_that_never_goes_on_is_let_go(app, monkeypatch):
         raise DebugError("this thread is in a system call")
 
     monkeypatch.setattr(app.daemon.debugger.session.target, "resume", refuse)
-    whys = []
-    for _ in range(6):
-        try:
-            whys.append((await server.debug_continue(timeout=5))["why"])
-            break
-        except ToolError as error:
-            whys.append(str(error))
-    assert "could not go on (this thread is in a system call), so it was let go" in whys[-1]
+    app.daemon.debugger.session.server.refusals = MAX_REFUSALS - 1  # gdb insisted
+    with contextlib.suppress(ToolError):
+        await app.daemon.debugger.session.gdb.run("-exec-continue")
     await app.assert_free()
+    with pytest.raises(ToolError, match=r"could not go on \(this thread is in a system call\)"):
+        await server.debug_state()
+
+
+async def test_refused_steps_do_not_end_the_session(app, monkeypatch):
+    app = app()
+    await app.attach()
+
+    async def refuse(step=None):
+        raise DebugError("this thread is in a system call")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.daemon.debugger.session.target, "resume", refuse)
+        for _ in range(MAX_REFUSALS + 2):
+            with pytest.raises(ToolError, match="in a system call"):
+                await server.debug_step("over")
+    assert (await server.debug_step("over"))["why"] == "step done"
+    app.daemon.debugger.session.gdb._process.kill()
+    await app.assert_free()
+    with pytest.raises(ToolError, match="gdb ended"):  # not the old refusals
+        await server.debug_state()
+
+
+async def test_slow_resume_is_not_taken_for_a_gdb_that_hangs(app, monkeypatch):
+    monkeypatch.setattr(debugger, "GDB_SILENT", 1.2)
+    app = app()
+    await app.attach()
+    await server.debug_break("twice")
+    target = app.daemon.debugger.session.target
+    target.stopped_at -= 10
+    apply = target._apply
+
+    async def slow():
+        await asyncio.sleep(1.1)
+        await apply()
+
+    monkeypatch.setattr(target, "_apply", slow)
+    assert await server.debug_continue(timeout=1) == {"state": "running"}
+    assert (await server.debug_wait())["why"] == "breakpoint at twice"
+
+
+async def test_app_that_ends_while_stopped_is_told(app):
+    app = app()
+    await app.attach()
+    target = app.daemon.debugger.session.target
+
+    async def exited():
+        return True
+
+    target.exited = exited
+    target.client._writer.close()  # as the payload does then
+    with pytest.raises(ToolError, match="the app ended"):
+        await server.debug_print("g_counter")
 
 
 async def test_unconfirmed_detach_is_told(app, monkeypatch):
@@ -604,6 +656,44 @@ async def test_bit_fields_are_not_watched(app, values):
     assert (await server.debug_watch("g_flags.other"))["size"] == 2
 
 
+async def test_bit_fields_of_a_class_are_told_from_the_rest(app, values):
+    await app(program=values).attach()
+    await server.debug_break(f"values.cpp:{line('method', VALUES)}")
+    await server.debug_continue()
+    for name in ("own", "this->own", "inherited", "g_child.inherited", "this->part", "inner.count"):
+        with pytest.raises(ToolError, match="bit-field"):
+            await server.debug_watch(name)
+    for name in (
+        "count",
+        "g_child.count",
+        "g_child.reference",
+        "whole_turns",
+        "this->whole",
+        "beside",
+    ):
+        await server.debug_watch(name)
+        await server.debug_watch(name, remove=True)
+
+
+def test_class_as_gdb_shows_it():
+    shown = """type = struct A : public B, private virtual ns::C<int, D<3> > {
+    unsigned int one : 3;
+    struct {
+        int two : 2;
+    } named;
+    union {
+        int three : 4;
+        struct {int four : 1;} deep[2];
+    };
+  public:
+    int five;
+    A(int);
+}
+"""
+    assert debugger.read_class(shown) == ({"one", "three"}, ["B", "ns::C<int, D<3> >"])
+    assert debugger.read_class("type = int\n") == (set(), [])
+
+
 async def test_watching_again_moves_to_the_new_address(app, values):
     await app(program=values).attach()
     await server.debug_break("bump")
@@ -670,7 +760,7 @@ async def test_memory_of_gdb_is_limited():
     gdb = await Gdb.start()
     try:
         soft, hard = resource.prlimit(gdb._process.pid, resource.RLIMIT_DATA)
-        assert soft == hard < 1 << 30
+        assert 0 < soft == hard < 1 << 30  # -1 is no limit
     finally:
         await gdb.close()
 
