@@ -17,7 +17,7 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 
 from .ps4debug import (
@@ -46,6 +46,8 @@ PAUSE_SLOT = BREAKPOINTS - 1
 # gdb's numbering for x86-64: 17 registers of 8 bytes, 7 of 4, then the floating-point ones.
 WIDE = "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip".split()
 NARROW = "eflags cs ss ds es fs gs".split()
+# A function may leave anything in these, so they say nothing about the ones that called it.
+SCRATCH = frozenset("rax rcx rdx rsi rdi r8 r9 r10 r11".split())
 FLOATING = [10] * 8 + [4] * 8 + [16] * 16 + [4]
 
 SYSCALL = b"\x0f\x05"
@@ -140,7 +142,9 @@ class Target:
         if self.thread not in self.threads:
             raise DebugError(f"the debugger reported a stop of unknown thread {self.thread}")
         real = await self.regs(self.thread)
-        self._before = event.regs if real != event.regs else None
+        # Only what gdb sees: the payload leaves garbage in the others.
+        moved = any(real[name] != event.regs[name] for name in WIDE + NARROW)
+        self._before = event.regs if moved else None
         self.reason = await self._why(event.regs["rip"], event.dr6)
         if self._pausing is not None:
             step_ended = self._stepping and self.signal == SIGTRAP and not self.reason
@@ -345,14 +349,18 @@ class Target:
             client.close()
 
 
-def encode_regs(regs: Regs) -> str:
-    wide = "".join(regs[name].to_bytes(8, "little").hex() for name in WIDE)
+def encode_regs(regs: Regs, hidden: Collection[str] = ()) -> str:
+    wide = "".join(
+        "x" * 16 if name in hidden else regs[name].to_bytes(8, "little").hex() for name in WIDE
+    )
     narrow = "".join(regs[name].to_bytes(4, "little").hex() for name in NARROW)
     return wide + narrow + "".join("x" * (2 * size) for size in FLOATING)
 
 
-def encode_reg(regs: Regs, number: int) -> str:
+def encode_reg(regs: Regs, number: int, hidden: Collection[str] = ()) -> str:
     names = WIDE + NARROW
+    if number < len(names) and names[number] in hidden:
+        return "x" * 16
     if number < len(names):
         return regs[names[number]].to_bytes(8 if number < len(WIDE) else 4, "little").hex()
     if number < len(names) + len(FLOATING):
@@ -370,6 +378,7 @@ class GdbServer:
         self.refusal = ""  # why a resume did not happen
         self.refusals = 0  # in a row
         self.gave_up = False
+        self.hidden: Collection[str] = ()  # registers that gdb is told are not available
         self.done = asyncio.Event()
         self._selected = 0
         self._server: asyncio.Server | None = None
@@ -500,10 +509,11 @@ class GdbServer:
         return number if number > 0 else self.target.thread
 
     async def _read_regs(self, _: str) -> str:
-        return encode_regs(await self.target.shown_regs(self._selected))
+        return encode_regs(await self.target.shown_regs(self._selected), self.hidden)
 
     async def _read_reg(self, args: str) -> str:
-        return encode_reg(await self.target.shown_regs(self._selected), int(args, 16))
+        regs = await self.target.shown_regs(self._selected)
+        return encode_reg(regs, int(args, 16), self.hidden)
 
     async def _read_memory(self, args: str) -> str:
         address, size = (int(part, 16) for part in args.split(","))

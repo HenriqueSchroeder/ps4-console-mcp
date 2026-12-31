@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import config, payload
 from .gdb import Gdb, check_expression, check_text, quote
-from .gdbstub import GdbServer, Target
+from .gdbstub import SCRATCH, GdbServer, Target
 from .ps4debug import EVENT_PORT, PORT, Client, DebugError, NotLoaded, SessionLost
 
 log = logging.getLogger(__name__)
@@ -45,6 +45,11 @@ FIELD = re.compile(r"(.+)(?:\.|->)\s*(\w+)")
 FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
 NO_SESSION = "nothing is being debugged: call debug_attach"
+UNAVAILABLE = "<unavailable>"
+LOST_IN_CALL = (
+    "not available in this frame: it was in a register that the called function may have reused. "
+    'debug_step("out") until this frame is #0 may bring it back'
+)
 
 
 @dataclass
@@ -475,6 +480,7 @@ class Debugger:
                     f"the app crashed with {session.target.fatal} and cannot go on: look around, "
                     "then debug_detach"
                 )
+            await self._whole(self._sound(session, self._hide_scratch(session, False)))
             session.server.refusals = 0
             session.resumed_at = time.monotonic()
             await self._whole(self._sound(session, session.gdb.run(command)))
@@ -551,7 +557,7 @@ class Debugger:
         text = check_expression(expression)
 
         async def look(session: Session) -> dict:
-            where = self._where(session, thread, frame)
+            where = await self._look_at(session, thread, frame)
             return {"value": _cut(await self._value(session, where, text), MAX_PRINT)}
 
         return await self._ask(look)
@@ -577,7 +583,7 @@ class Debugger:
         async def insert(session: Session) -> dict:
             # The address is watched, not the expression: gdb would follow every pointer in it
             # with one more register, and check a variable of a function at each return.
-            where = self._where(session, thread, frame)
+            where = await self._look_at(session, thread, frame)
             value = await self._value(session, where, f"*&({text})")
             address = int(await self._value(session, where, f"(unsigned long)&({text})"))
             size = int(await self._value(session, where, f"sizeof({text})"))
@@ -671,21 +677,60 @@ class Debugger:
     def _where(session: Session, thread: int | None, frame: int) -> str:
         return f"--thread {thread or session.gdb.thread} --frame {frame}"
 
+    async def _look_at(self, session: Session, thread: int | None, frame: int) -> str:
+        """`_where`, with the registers that are true there. Compilers may say that a variable is
+        in a scratch register during a call, and gdb would show what the called function left."""
+        outer = frame > 0 and frame >= await self._innermost(session, thread, frame)
+        await self._hide_scratch(session, outer)
+        return self._where(session, thread, frame)
+
+    async def _innermost(self, session: Session, thread: int | None, limit: int) -> int:
+        """How many frames, up to `limit`, belong to the function that is running: the first and
+        those it was inlined into, which share its registers."""
+        top = await self._value(session, self._where(session, thread, 0), "$sp")
+        for frame in range(1, limit + 1):
+            if await self._value(session, self._where(session, thread, frame), "$sp") != top:
+                return frame
+        return limit + 1
+
+    @staticmethod
+    async def _hide_scratch(session: Session, hide: bool) -> None:
+        hidden = SCRATCH if hide else ()
+        if session.server.hidden != hidden:
+            session.server.hidden = hidden
+            await session.gdb.console("maintenance flush register-cache")
+
     @staticmethod
     async def _value(session: Session, where: str, text: str) -> str:
         command = f"-data-evaluate-expression {where} {quote(text)}"
-        return (await session.gdb.command(command))["value"]
+        try:
+            value = (await session.gdb.command(command))["value"]
+        except DebugError as error:
+            if str(error) != "value is not available":
+                raise
+            value = UNAVAILABLE
+        if value == UNAVAILABLE:
+            raise DebugError(LOST_IN_CALL)
+        return value
 
     async def _describe(self, session: Session, thread: int | None = None, frame: int = 0) -> dict:
-        gdb, where = session.gdb, self._where(session, thread, frame)
+        gdb = session.gdb
         only = f"--thread {thread or gdb.thread}"
         frames = (await gdb.command(f"-stack-list-frames {only} 0 {MAX_FRAMES - 1}"))["stack"]
-        arguments = await gdb.command(
-            f"-stack-list-arguments {only} --simple-values 0 {MAX_FRAMES - 1}"
-        )
+        innermost = await self._innermost(session, thread, len(frames) - 1)
+        arguments = []
+        for hide, first, last in (
+            (False, 0, innermost - 1),
+            (True, innermost, len(frames) - 1),
+        ):
+            if first <= last:
+                await self._hide_scratch(session, hide)
+                command = f"-stack-list-arguments {only} --simple-values {first} {last}"
+                arguments += (await gdb.command(command))["stack-args"]
+        where = await self._look_at(session, thread, frame)
         variables = (await gdb.command(f"-stack-list-variables {where} --all-values"))["variables"]
         stack = []
-        for one, given in zip(frames, arguments["stack-args"], strict=False):
+        for one, given in zip(frames, arguments, strict=False):
             text = ", ".join(
                 f"{arg['name']}={_cut(arg.get('value', '...'), 80)}" for arg in given["args"]
             )

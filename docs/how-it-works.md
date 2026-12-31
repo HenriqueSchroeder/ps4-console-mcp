@@ -51,6 +51,9 @@ correction: after a lost frame it asks the console for a clean one.
   or lines and variables would be wrong.
 - **There is no real pause.** The payload cannot stop a running app, so a stop is a breakpoint on
   the function given to `debug_attach`.
+- **It does not guess what a caller had in its registers.** Some compilers say that a variable is in a
+  register that the called function may have reused, and gdb would show what is there now. In those
+  frames the variable is `<unavailable>`.
 - **gdb is kept on a leash.** It gets a private copy of the program, runs no scripts found in it, and
   has a memory limit and no usable shell. Text from the agent goes in as names and expressions, never as commands.
 - **An app left stopped is let go later.** The open session is written to

@@ -94,7 +94,13 @@ __attribute__((noinline)) int shadow(int start) {
   return value;
 }
 
+__attribute__((always_inline)) inline void inlined(int amount) {
+  g_unused[0] = amount;
+  g_unused[1] = amount;  // inlined
+}
+
 __attribute__((noinline)) void turn(int count) {
+  inlined(count);
   through(g_array[1]);
   bump(&g_records[count % 2]);
   shadow(1);

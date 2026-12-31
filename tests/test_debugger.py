@@ -159,6 +159,36 @@ async def test_a_watched_variable(app):
     assert (await server.debug_continue(timeout=1)) == {"state": "running"}
 
 
+async def test_registers_that_a_call_may_have_changed(app, values):
+    """clang says that an argument is in one during the call, and gdb showed what was there."""
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    await server.debug_continue()
+    for name in ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"):
+        await server.debug_print(f"${name}")
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_print(f"${name}", frame=1)
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_watch(f"*(int*)${name}", frame=1)
+    for name in ("rip", "rsp", "rbp", "rbx", "r12", "r13", "r14", "r15"):
+        await server.debug_print(f"${name}", frame=1)
+    count = int(await server.debug_print("count", frame=1))
+    assert (await server.debug_state(frame=1))["arguments"] == {"count": str(count)}
+    found = await server.debug_step("out")
+    assert found["stack"][0].startswith("#0 turn")
+    await server.debug_print("$rdi")
+
+
+async def test_an_inlined_function_shares_the_registers(app, values):
+    await app(program=values).attach()
+    await server.debug_break(f"values.cpp:{line('inlined', VALUES)}")
+    found = await server.debug_continue()
+    assert [one.split()[1] for one in found["stack"]] == ["inlined", "turn", "main"]
+    assert await server.debug_print("$rdi", frame=1) == await server.debug_print("$rdi")
+    with pytest.raises(ToolError, match="not available in this frame"):
+        await server.debug_print("$rdi", frame=2)
+
+
 async def test_what_cannot_be_watched(app):
     await app().attach()
     with pytest.raises(ToolError, match="pick one field"):
