@@ -48,7 +48,7 @@ NARROW = "eflags cs ss ds es fs gs".split()
 FLOATING = [10] * 8 + [4] * 8 + [16] * 16 + [4]
 
 SYSCALL = b"\x0f\x05"
-STOP_TIMEOUT = 2.0  # for a stop asked for before detaching
+STOP_TIMEOUT = 2.0  # for the last things to happen before letting go
 
 PUSH_POP_NOP = {*range(0x50, 0x60), 0x90}
 ONE_BYTE = PUSH_POP_NOP | {
@@ -107,7 +107,6 @@ class Target:
     async def _start_pausing(self) -> None:
         if self._stepping:  # and maybe blocked: the payload would drop the stop of any other
             await self.client.forget_step()
-            self._stepping = False
         address = self.pause_at
         for _ in range(16):
             if (byte := (await self._raw(address, 1))[0]) not in PUSH_POP_NOP:
@@ -140,7 +139,8 @@ class Target:
         self._before = event.regs if real != event.regs else None
         self.reason = await self._why(event.regs["rip"], event.dr6)
         if self._pausing is not None:
-            if self.reason == "pause":
+            step_ended = self._stepping and self.signal == SIGTRAP and not self.reason
+            if self.reason == "pause" or step_ended:
                 self.signal, self.reason = SIGINT, ""
             await self._stop_pausing()
         self._stepping = False
@@ -294,7 +294,7 @@ class Target:
             # The payload hides a watched write made by the instruction it ran by itself.
             self._before, self.signal, self.reason = None, SIGTRAP, await self._changed()
             return
-        if step is not None and step != self.thread:
+        if step is not None:
             await self._check_step(step)
         await self._apply()
         self._stepping = step is not None
@@ -310,8 +310,10 @@ class Target:
         regs = await self.regs(thread)
         if self._waiting(thread, regs):
             raise DebugError("this thread is waiting for its own breakpoint to be reported")
-        # The step would only end with the call, which may be never.
-        if await self.read(regs["rip"] - 2, 2) == SYSCALL:
+        # The step would only end with the call, which may be never. One about to enter a call
+        # is right on it; one waiting in it is just past it.
+        inside = thread != self.thread and await self.read(regs["rip"] - 2, 2) == SYSCALL
+        if inside or await self.read(regs["rip"], 2) == SYSCALL:
             raise DebugError("this thread is in a system call")
 
     async def detach(self) -> None:
@@ -422,6 +424,11 @@ class GdbServer:
             why = "app exited" if await self.target.exited() else f"connection lost: {error}"
             if why == "app exited":
                 writer.write(_packet("W00"))
+                # Closed before gdb acknowledges it, gdb reports a broken connection instead.
+                with contextlib.suppress(OSError, EOFError, TimeoutError):
+                    async with asyncio.timeout(STOP_TIMEOUT):
+                        while await reader.readexactly(1) != b"+":
+                            pass
         except (Ended, OSError, EOFError):
             pass
         except Exception:

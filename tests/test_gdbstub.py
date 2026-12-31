@@ -431,6 +431,55 @@ async def test_an_interrupt_stops_a_step_that_does_not_end(debug):
     assert session.target.signal == 2 and session.target.thread != session.fake.pid
 
 
+async def test_an_interrupt_is_not_lost_when_the_step_ends_first(debug):
+    session = await debug()
+    target = session.target
+    await target.add_watchpoint(session.address("g_counter"), 4)
+    await target.resume()
+    await target.wait()
+    assert target.reason.startswith("watch:")  # which leaves its bit in DR6
+    for _ in range(5):
+        await target.resume(target.thread)
+        await target.pause()
+        await asyncio.wait_for(target.wait(), 5)
+        assert (target.signal, target.reason) == (2, "")
+
+
+async def test_a_system_call_is_not_stepped_into(debug):
+    """Blocked there, the thread would keep the trap for after the detach."""
+    session = await debug()
+    target = session.target
+    regs = await target.regs(target.thread)
+    maps = [m for m in await session.client.maps(session.fake.pid) if m.prot == 5]
+    libc = max(maps, key=lambda m: m.end - m.start)
+    code = await target.read(libc.start, 1 << 20)
+    target._regs[target.thread] = {**regs, "rip": libc.start + code.index(b"\x0f\x05")}
+    target._before = None
+    with pytest.raises(DebugError, match="system call"):
+        await target.resume(target.thread)
+    assert not target.running
+
+
+async def test_detach_after_interrupting_a_step_still_waits(debug):
+    session = await step_asleep(debug)
+    await session.target.pause()
+    await session.server.stop()
+    assert not session.target.running
+    await session.assert_free()
+
+
+async def test_gdb_has_time_to_hear_that_the_app_exited(debug):
+    session = await debug(EXITS)
+    reader, writer = await asyncio.open_unix_connection(str(session.socket))
+    writer.write(b"$vCont;c#a8")
+    assert (await reader.readuntil(b"#")).endswith(b"$W00#")
+    assert await reader.readexactly(2) == b"b7"
+    await asyncio.sleep(0.2)
+    assert not session.server.done.is_set()
+    writer.write(b"+")
+    await asyncio.wait_for(session.server.done.wait(), 3)
+
+
 async def test_detach_in_the_middle_of_a_step_stops_first(debug):
     session = await step_asleep(debug)
     await session.server.stop()

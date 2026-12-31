@@ -218,8 +218,10 @@ class FakePs4Debug:
     def _step_alone(self, thread: int) -> None:
         self._run(thread, STEP)
         while thread not in self.at_stop and not self.gone:
-            os.waitpid(thread, WALL)
+            _, status = os.waitpid(thread, WALL)
             self.at_stop.add(thread)
+            if status >> 16 == EVENT_STOP:  # left from stopping it before: nothing ran
+                self._run(thread, STEP)
 
     def _dispatch(self) -> None:
         if self.gone:
