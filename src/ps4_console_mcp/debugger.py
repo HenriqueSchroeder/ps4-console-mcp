@@ -46,7 +46,13 @@ FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
 NO_SESSION = "nothing is being debugged: call debug_attach"
 UNAVAILABLE = "<unavailable>"
+NOT_READ = "it may be in a floating-point register, and those cannot be read"
 REFERENCE = re.compile(r"@0x[0-9a-f]+")
+FLOATING = re.compile(r"\b(float|double|_Complex|_Float\w+|__m\d+\w*|__vector)\b")
+COMMENT = re.compile(r"/\*.*?\*/", re.S)
+WHOLE = re.compile(
+    r"\s*(const |volatile )*(unsigned|signed|char|short|int|long|bool|_Bool|u?int\d+_t|s?size_t)\b"
+)
 LOST_IN_CALL = (
     "not available in this frame: it was in a register that the called function may have reused. "
     'debug_step("out") until this frame is #0 may bring it back'
@@ -691,10 +697,11 @@ class Debugger:
     async def _innermost(self, session: Session, thread: int | None, limit: int) -> int:
         """How many frames, up to `limit`, belong to the function that is running: the first and
         those it was inlined into, which share its registers."""
-        top = await self._value(session, self._where(session, thread, 0), "$sp")
-        for frame in range(1, limit + 1):
-            if await self._value(session, self._where(session, thread, frame), "$sp") != top:
-                return frame
+        await self._hide_scratch(session, False)  # some prologues need them to find the caller
+        for frame in range(limit + 1):
+            where = self._where(session, thread, frame)
+            if "inlined into frame" not in await session.gdb.console("info frame", where):
+                return frame + 1
         return limit + 1
 
     @staticmethod
@@ -714,11 +721,12 @@ class Debugger:
                 raise
             value = UNAVAILABLE
         if value == UNAVAILABLE:
-            raise DebugError(LOST_IN_CALL)
+            raise DebugError(LOST_IN_CALL if session.server.hidden else NOT_READ)
         return value
 
     async def _describe(self, session: Session, thread: int | None = None, frame: int = 0) -> dict:
         gdb = session.gdb
+        await self._hide_scratch(session, False)
         only = f"--thread {thread or gdb.thread}"
         frames = (await gdb.command(f"-stack-list-frames {only} 0 {MAX_FRAMES - 1}"))["stack"]
         innermost = await self._innermost(session, thread, len(frames) - 1)
@@ -730,7 +738,10 @@ class Debugger:
             if first <= last:
                 await self._hide_scratch(session, hide)
                 command = f"-stack-list-arguments {only} --simple-values {first} {last}"
-                arguments += (await gdb.command(command))["stack-args"]
+                try:
+                    arguments += (await gdb.command(command))["stack-args"]
+                except DebugError:  # the way to the callers was in one of the hidden registers
+                    arguments += [{"args": [{"name": "?"}]}] * (last - first + 1)
         where = await self._look_at(session, thread, frame)
         variables = (await gdb.command(f"-stack-list-variables {where} --all-values"))["variables"]
         stack = []
@@ -751,8 +762,24 @@ class Debugger:
             group = found["arguments" if "arg" in one else "locals"]
             group.setdefault(one["name"], _cut(one["value"]))
         if "return-value" in gdb.stop:
-            found["returned"] = _cut(gdb.stop["return-value"])
+            read = await self._is_read(gdb, gdb.stop["gdb-result-var"])
+            found["returned"] = _cut(gdb.stop["return-value"]) if read else f"unknown: {NOT_READ}"
         return found
+
+    @staticmethod
+    async def _is_read(gdb: Gdb, result: str) -> bool:
+        """Whether a returned value came in registers that are read: gdb takes others as zero."""
+        try:
+            kind = COMMENT.sub("", await gdb.console(f"ptype/omt {result}")).removeprefix("type = ")
+            size = (await gdb.command(f'-data-evaluate-expression "sizeof({result})"'))["value"]
+        except DebugError:
+            return False
+        if "{" not in kind:
+            return kind.rstrip().endswith(("*", "&", ")")) or not FLOATING.search(kind)
+        if kind.startswith("enum") or int(size) > 16:  # the big ones come through memory
+            return True
+        fields = [one for one in kind.splitlines() if one.rstrip().endswith(";")]
+        return all("*" in one or "&" in one or WHOLE.match(one) for one in fields)
 
     @staticmethod
     def _why(session: Session) -> str:

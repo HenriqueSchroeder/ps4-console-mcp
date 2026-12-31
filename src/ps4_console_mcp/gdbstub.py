@@ -359,13 +359,9 @@ def encode_regs(regs: Regs, hidden: Collection[str] = ()) -> str:
 
 def encode_reg(regs: Regs, number: int, hidden: Collection[str] = ()) -> str:
     names = WIDE + NARROW
-    if number < len(names) and names[number] in hidden:
-        return "x" * 16
-    if number < len(names):
-        return regs[names[number]].to_bytes(8 if number < len(WIDE) else 4, "little").hex()
-    if number < len(names) + len(FLOATING):
-        return "x" * (2 * FLOATING[number - len(names)])
-    raise DebugError(f"no register {number}")
+    if number >= len(names) or names[number] in hidden:
+        return "x" * 16  # not available, whatever its size
+    return regs[names[number]].to_bytes(8 if number < len(WIDE) else 4, "little").hex()
 
 
 class GdbServer:

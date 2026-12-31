@@ -18,6 +18,7 @@ from conftest import (
     CRASHES,
     EXITS,
     LATE_THREAD,
+    OPTIMIZED,
     QUIET_SIGNALS,
     SIGNALS,
     VALUES,
@@ -177,6 +178,47 @@ async def test_registers_that_a_call_may_have_changed(app, values):
     found = await server.debug_step("out")
     assert found["stack"][0].startswith("#0 turn")
     await server.debug_print("$rdi")
+
+
+async def test_functions_that_ended_in_a_jump_share_no_registers(app, optimized):
+    """gdb rebuilds the frames of tail calls, on top of the same stack pointer."""
+    await app(program=optimized).attach()
+    await server.debug_break(f"optimized.c:{line('clobbered', OPTIMIZED)}")
+    found = await server.debug_continue()
+    assert [one.split()[1] for one in found["stack"]][:4] == ["clobber", "tail2", "tail1", "turn"]
+    for frame in (1, 2, 3):
+        with pytest.raises(ToolError, match="not available in this frame"):
+            await server.debug_print("$rdi", frame=frame)
+
+
+async def test_floating_point_registers_are_not_made_up(app, optimized):
+    await app(program=optimized).attach()
+    for function, returned in (("scaled", "unknown"), ("point", "unknown"), ("pair", "{first = 3")):
+        await server.debug_break(function)
+        await server.debug_continue()
+        if function == "scaled":
+            with pytest.raises(ToolError, match="floating-point register"):
+                await server.debug_print("value")
+        found = await server.debug_step("out")
+        assert found["returned"].startswith(returned)
+        await server.debug_break(function, remove=True)
+
+
+async def test_callers_that_cannot_be_reached_without_the_registers(app, values, monkeypatch):
+    """A prologue that realigns the stack may leave the only way to the caller in r10."""
+    await app(program=values).attach()
+    await server.debug_break("bump")
+    asked = Gdb.command
+
+    async def refuse(self, text):
+        if text.startswith("-stack-list-arguments") and not text.endswith(" 0 0"):
+            raise DebugError("-stack-list-arguments: Not enough frames in stack.")
+        return await asked(self, text)
+
+    monkeypatch.setattr(Gdb, "command", refuse)
+    found = await server.debug_continue()
+    assert found["stack"][0].startswith("#0 bump") and "record=0x" in found["stack"][0]
+    assert found["stack"][1].startswith("#1 turn") and found["stack"][1].endswith("(?=...)")
 
 
 async def test_a_reference_is_printed_with_its_value(app, values):

@@ -335,7 +335,7 @@ async def test_garbage_does_not_break_it(debug):
 
     writer.write(b"\x03noise$g#00")
     assert await reader.readexactly(1) == b"-"
-    failing = (b"m", b"m-1,4", b"mffffffffffffffff,10", b"m10000000000000000,1", b"pzz", b"pffff")
+    failing = (b"m", b"m-1,4", b"mffffffffffffffff,10", b"m10000000000000000,1", b"pzz")
     for packet in (
         *failing,
         b"Hg7fffffff",
@@ -349,6 +349,7 @@ async def test_garbage_does_not_break_it(debug):
         assert await ask(packet) == b"E01", packet
     for packet in (b"", b"!", b"vMustReplyEmpty", b"Z4,10,4", b"qNothing"):
         assert await ask(packet) == b"", packet
+    assert await ask(b"pffff") == b"x" * 16  # not available
     assert (await ask(b"?")).startswith(b"T02thread:")
     writer.close()
 
