@@ -52,7 +52,7 @@ correction: after a lost frame it asks the console for a clean one.
 - **There is no real pause.** The payload cannot stop a running app, so a stop is a breakpoint on
   the function given to `debug_attach`.
 - **gdb is kept on a leash.** It gets a private copy of the program, runs no scripts found in it, and
-  has no usable shell. Text from the agent goes in as names and expressions, never as commands.
+  has a memory limit and no usable shell. Text from the agent goes in as names and expressions, never as commands.
 - **An app left stopped is let go later.** The open session is written to
   `~/.config/ps4-console-mcp/debug-session.json`; if the network or the computer goes down, the
   next daemon closes it as soon as the console answers.

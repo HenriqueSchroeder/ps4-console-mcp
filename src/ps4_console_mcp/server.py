@@ -224,7 +224,7 @@ async def status() -> dict:
         hints.append("GoldHEN's FTP is off: files and push_pkg need it enabled in its menu")
     elif state == "on" and not klog_on:
         hints.append("GoldHEN's klog is off: logs and crash_report need it enabled in its menu")
-    debugger = daemon["debugging"] or jailbroken and await port_open(host, ps4debug.PORT)
+    debugger = daemon["debugging"] or state == "on" and await port_open(host, ps4debug.PORT)
     if debugger:
         available += DEBUG_TOOLS
         hints.append(
@@ -519,7 +519,8 @@ async def debug_watch(
     """Stop when a variable changes, to find out who writes to it. The app has to be stopped.
 
     expression: a variable or field of 1, 2, 4 or 8 bytes ("state->count"). Its address now is
-      what is watched: a local variable's is reused by others once its function returns.
+      what is watched: a local variable's is reused by others once its function returns. Watching
+      the same expression again moves the watch to its address now.
     remove: with the same expression, stops watching. At most 3 at a time.
     thread, frame: where to evaluate it, as in `debug_state`.
     """
@@ -559,8 +560,10 @@ async def debug_wait(timeout: float = 30) -> dict:
 
 @mcp.tool(annotations=ACT)
 async def debug_pause(timeout: float = 10) -> dict:
-    """Stop the running app the next time it gets to the `stop_at` of `debug_attach`. An app stuck
-    somewhere else cannot be paused: then state is "running". timeout: 1..90 s."""
+    """Stop the running app the next time it gets to the `stop_at` of `debug_attach`. timeout:
+    1..90 s; if it runs out, state is "running" and the request stands: the app will stop
+    whenever it gets there, so follow with `debug_wait` or `debug_detach`. An app stuck
+    elsewhere never does."""
     return await _call({"cmd": "debug_pause", "timeout": timeout})
 
 

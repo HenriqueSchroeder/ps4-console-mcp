@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -48,6 +49,7 @@ NARROW = "eflags cs ss ds es fs gs".split()
 FLOATING = [10] * 8 + [4] * 8 + [16] * 16 + [4]
 
 SYSCALL = b"\x0f\x05"
+MAX_REFUSALS = 5  # gdb may insist for ever
 STOP_TIMEOUT = 2.0  # for the last things to happen before letting go
 
 PUSH_POP_NOP = {*range(0x50, 0x60), 0x90}
@@ -75,6 +77,7 @@ class Target:
     def __init__(self, client: Client, pid: int, pause_at: int):
         self.client, self.pid, self.pause_at = client, pid, pause_at
         self.running = True
+        self.stopped_at = 0.0
         self.thread = 0
         self.signal = 0
         self.reason = ""  # as in gdb's stop reply: "swbreak:;", "watch:7f00;"
@@ -128,6 +131,7 @@ class Target:
 
     async def _stopped(self, event: Event) -> None:
         self.running = False
+        self.stopped_at = time.monotonic()
         self.thread, self.signal = event.thread, event.signal
         self.fatal = FATAL.get(event.signal)
         self._regs.clear()
@@ -363,7 +367,8 @@ class GdbServer:
         self.target = target
         self.ended = ""  # why the session is over
         self.released = False  # whether the console confirmed that the app is free
-        self.refusal = ""  # why the last resume did not happen
+        self.refusal = ""  # why a resume did not happen
+        self._refusals = 0  # in a row
         self.done = asyncio.Event()
         self._selected = 0
         self._server: asyncio.Server | None = None
@@ -474,7 +479,11 @@ class GdbServer:
                 raise SessionLost(str(error)) from None
             log.info("resume: %s", error)
             self.refusal = str(error)
+            self._refusals += 1
+            if self._refusals == MAX_REFUSALS:
+                raise Ended from None
             return FAILED
+        self._refusals = 0
         if self.target.running:
             await self.target.wait()
         self._selected = self.target.thread

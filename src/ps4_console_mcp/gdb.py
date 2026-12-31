@@ -10,6 +10,7 @@ import itertools
 import logging
 import os
 import re
+import resource
 import shutil
 import time
 
@@ -20,6 +21,8 @@ log = logging.getLogger(__name__)
 
 COMMAND_TIMEOUT = 30.0
 MAX_LINE = 16 * 1024 * 1024
+# A small program file may unpack into gigabytes, and the daemon shares its memory limit.
+MAX_MEMORY = 600 * 1024 * 1024
 MAX_EXPRESSION = 300
 REGISTERS = "|".join([*WIDE, *NARROW, "pc", "sp", "fp"])
 OTHER_VARIABLE = re.compile(rf"\$(?!(?:{REGISTERS})\b)")
@@ -129,6 +132,7 @@ class Gdb:
         self._tokens = itertools.count(1)
         self._waiting: dict[str, asyncio.Future] = {}
         self._messages: list[str] = []
+        self._output: list[str] = []
         self.stopped = asyncio.Event()
         self.stop: dict = {}  # the last *stopped
         self.stopped_at = 0.0
@@ -148,6 +152,8 @@ class Gdb:
             stderr=asyncio.subprocess.DEVNULL,
             limit=MAX_LINE,
         )
+        if hasattr(resource, "prlimit"):
+            resource.prlimit(process.pid, resource.RLIMIT_DATA, (MAX_MEMORY, MAX_MEMORY))
         gdb = cls(process)
         try:
             for setting in SETTINGS:
@@ -165,8 +171,9 @@ class Gdb:
         await self._process.wait()
         await asyncio.wait([self._reader])
 
-    async def console(self, command: str) -> None:
-        await self.command(f"-interpreter-exec console {quote(command)}")
+    async def console(self, command: str, where: str = "") -> str:
+        await self.command(f"-interpreter-exec {where} console {quote(command)}")
+        return "".join(self._output)
 
     async def command(self, text: str) -> dict:
         if self._reader.done():
@@ -174,6 +181,7 @@ class Gdb:
         token = str(next(self._tokens))
         answer = self._waiting[token] = asyncio.get_running_loop().create_future()
         self._messages.clear()
+        self._output.clear()
         self._process.stdin.write(f"{token}{text}\n".encode())
         try:
             return await asyncio.wait_for(answer, COMMAND_TIMEOUT)
@@ -207,8 +215,8 @@ class Gdb:
                     answer.set_exception(DebugError("gdb ended"))
 
     def _on_line(self, line: str) -> None:
-        if line[:1] == "&":
-            self._messages.append(unescape(line[2:-1]))
+        if line[:1] in ("&", "~"):
+            (self._messages if line[0] == "&" else self._output).append(unescape(line[2:-1]))
             return
         if not (record := RECORD.fullmatch(line)):
             return

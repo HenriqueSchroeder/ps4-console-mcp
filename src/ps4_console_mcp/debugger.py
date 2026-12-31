@@ -35,6 +35,10 @@ MAX_FRAMES = 20
 MAX_VALUE = 600
 MAX_PRINT = 8000
 PAUSED = "SIGINT"
+NOT_RESUMED = "0"  # the signal gdb makes up when the bridge refuses
+GDB_SILENT = 3.0
+SAME_SIZE = {1: "signed char", 2: "short", 4: "int", 8: "long"}
+FIELD = re.compile(r"(.+)(?:\.|->)\s*(\w+)")
 FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
 NO_SESSION = "nothing is being debugged: call debug_attach"
@@ -66,8 +70,9 @@ def parse_program(content: bytes) -> Program:
         ]
         found = {}
         for name, _, _, address, offset, length in headers:
-            begin = headers[names][4] + name
-            found[content[begin : content.index(b"\0", begin)]] = address, offset, length
+            for wanted in (b".text", b".debug_line"):
+                if content.startswith(wanted + b"\0", headers[names][4] + name):
+                    found[wanted] = address, offset, length
         address, offset, length = found[b".text"]
         text = content[offset : offset + length]
         if not text or len(text) != length:
@@ -127,7 +132,8 @@ class Session:
     target: Target
     server: GdbServer
     gdb: Gdb
-    points: dict[tuple[str, str], str] = field(default_factory=dict)  # (kind, text): gdb's number
+    # (kind, text): gdb's number, and the address for a watch
+    points: dict[tuple[str, str], tuple[str, int]] = field(default_factory=dict)
     why: str = ""  # we ended it
     last_use: float = field(default_factory=time.monotonic)
     closing: asyncio.Task | None = None
@@ -145,6 +151,7 @@ class Debugger:
         self.session: Session | None = None
         self.ended = ""  # how the last session finished
         self._attaching: asyncio.Task | None = None
+        self._leaving = False
 
     @property
     def active(self) -> bool:
@@ -161,20 +168,28 @@ class Debugger:
         async with self.lock:
             if self.session:
                 raise DebugError("already debugging: debug_detach first")
+            if self._leaving:
+                raise DebugError("the daemon is stopping")
             self._attaching = asyncio.ensure_future(self._attach(elf, stop_at, place, timeout))
             try:
-                self.session = await self._attaching
+                await self._attaching
+                return await self._describe(self.session)
+            except BaseException:  # nobody would know that the app is stopped
+                await self._whole(self._detach("it could not be started"))
+                raise
             finally:
                 self._attaching = None
-            self.ended = ""
-            return await self._describe(self.session)
 
-    async def _attach(self, elf, stop_at: str, place: str, timeout: float) -> Session:
+    async def _attach(self, elf, stop_at: str, place: str, timeout: float) -> None:
         copy = config.cache_dir() / "debugged.elf"
         gdb = client = target = None
-        free = True
+        recorded, free = False, True
         try:
-            await self._recover()
+            if not await self._recover():
+                raise DebugError(
+                    "the last session was cut and its app may still be frozen: it is let go as "
+                    "soon as the console answers. Is the console on and on this network?"
+                )
             program = await asyncio.to_thread(copy_program, elf, copy)
             client = await Client.connect(self.host, self.port)
             pid, base = await self._find(client, program)
@@ -182,7 +197,7 @@ class Debugger:
             await gdb.console(f"symbol-file -o {base - program.start:#x} {quote(str(copy))}")
             pause_at = await self._address(gdb, place, stop_at)
             self._remember(pid)
-            free = False
+            recorded, free = True, False
             try:
                 await client.attach(pid, self.event_port)
             except SessionLost:
@@ -219,13 +234,13 @@ class Debugger:
             if gdb:
                 await gdb.close()
             copy.unlink(missing_ok=True)
-            if free:
+            if recorded and free:
                 self._forget()
             raise
-        session = Session(str(elf), stop_at, target, server, gdb)
+        self.ended = ""
+        self.session = session = Session(str(elf), stop_at, target, server, gdb)
         session.closing = asyncio.create_task(self._close(session, copy))
         log.info("debugging process %d", pid)
-        return session
 
     async def _find(self, client: Client, program: Program) -> tuple[int, int]:
         """The open app that runs this very program, and where in memory it is."""
@@ -253,7 +268,10 @@ class Debugger:
         found = (await gdb.command(f"-break-insert {place}"))["bkpt"]
         await gdb.command(f"-break-delete {found['number']}")
         if not found.get("addr", "").startswith("0x"):
-            raise DebugError(f"{name} is in more than one place: use file:line")
+            raise DebugError(
+                f"{name} is in more than one place: give its full signature, like "
+                "ns::draw(int), or a line that is only in one"
+            )
         return int(found["addr"], 16)
 
     async def detach(self, why: str = "detached") -> str | None:
@@ -273,87 +291,106 @@ class Debugger:
         """Whoever ended it, everything goes away here."""
         server = session.server
         await server.done.wait()
-        await session.gdb.close()
-        await asyncio.to_thread(copy.unlink, missing_ok=True)
-        if server.released:
-            self._forget()
-        if server.ended == "detached":
-            self.ended = session.why or "gdb ended, so the app was let go"
+        why = server.ended
+        if why == "detached":
+            why = session.why or "gdb ended, so the app was let go"
+            if server.refusal and not session.why:
+                why = f"the app could not go on ({server.refusal}), so it was let go"
         elif server.released:
-            self.ended = "the app ended"
-        else:
-            self.ended = (
-                f"{server.ended}. If the app is frozen, it is let go when the console answers"
+            why = "the app ended"
+        if not server.released:
+            why += (
+                ". The console did not confirm it: if the app is frozen, it is let go as soon as "
             )
-        self.session = None
-        log.info("debugging over: %s", self.ended)
+            why += "the console answers"
+        try:
+            await session.gdb.close()
+            if server.released:
+                self._forget()
+            await asyncio.to_thread(copy.unlink, missing_ok=True)
+        except OSError as error:
+            log.warning("cleaning up: %s", error)
+        finally:
+            self.ended, self.session = why, None
+            log.info("debugging over: %s", why)
 
     # The app is not left behind
 
     def _remember(self, pid: int) -> None:
         path = config.debug_session_path()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path.write_text(json.dumps({"host": self.host, "pid": pid}))
+        path.write_text(json.dumps({"pid": pid}))
 
     def _forget(self) -> None:
         config.debug_session_path().unlink(missing_ok=True)
 
-    async def _recover(self) -> None:
-        """Lets go of an app that a lost session may have left stopped."""
+    async def _recover(self) -> bool:
+        """Lets go of an app that a lost session may have left stopped. False if the console does
+        not answer, and it has to be tried again."""
         try:
-            left = json.loads(config.debug_session_path().read_text())
-            host, pid = config.check_host(left["host"]), int(left["pid"])
+            pid = int(json.loads(config.debug_session_path().read_text())["pid"])
         except FileNotFoundError:
-            return
-        except (OSError, ValueError, KeyError, TypeError, config.ConfigError):
+            return True
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
             self._forget()
-            return
+            return True
         try:
-            client = await Client.connect(host, self.port)
+            client = await Client.connect(self.host, self.port)
         except NotLoaded:  # the console restarted, and the app with it
             self._forget()
-            return
+            return True
         except DebugError as error:
             log.info("the last session is still to be closed: %s", error)
-            return
+            return False
         try:
             if pid in [number for _, number in await client.processes()]:
                 await client.detach()
                 log.info("closed the last session")
         except SessionLost:
-            return
+            return False
         except DebugError:
             pass  # refused: nothing is attached
         finally:
             client.close()
         self._forget()
+        return True
 
     async def run(self, stopping: asyncio.Event) -> None:
-        recover_at = 0.0
-        while not stopping.is_set():
-            now = time.monotonic()
-            if not self.active:
-                if now >= recover_at and config.debug_session_path().exists():
-                    recover_at = now + RECOVER_EVERY
-                    async with self.lock:
-                        if not self.session:
-                            await self._recover()
-            elif self._forgotten(now):
-                await self.detach(
-                    f"the app was stopped for {IDLE_STOPPED:.0f} s without a debug call, so it "
-                    "was let go"
-                )
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(stopping.wait(), min(1, IDLE_STOPPED / 4))
-        if self._attaching:
-            self._attaching.cancel()
-        await self.detach("the daemon stopped")
+        self._recover_at = 0.0
+        try:
+            while not stopping.is_set():
+                try:
+                    await self._look_after()
+                except Exception:  # whatever it is, the next look has to happen
+                    log.exception("debugger")
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stopping.wait(), min(1, IDLE_STOPPED / 4))
+        finally:
+            self._leaving = True
+            if self._attaching:
+                self._attaching.cancel()
+            await self.detach("the daemon stopped")
+
+    async def _look_after(self) -> None:
+        now = time.monotonic()
+        if not self.active:
+            if now >= self._recover_at and config.debug_session_path().exists():
+                self._recover_at = now + RECOVER_EVERY
+                async with self.lock:
+                    if not self.session:
+                        await self._recover()
+        elif self._forgotten(now):
+            await self.detach(
+                f"the app was stopped for {IDLE_STOPPED:.0f} s without a debug call, so it "
+                "was let go"
+            )
 
     def _forgotten(self, now: float) -> bool:
+        """Asks the bridge, not gdb, which may be the one that hangs."""
         session = self.session
-        if not session or not session.stopped or self.lock.locked():
+        if not session or session.target.running or self.lock.locked():
             return False
-        return now - max(session.last_use, session.gdb.stopped_at) > IDLE_STOPPED
+        return now - max(session.last_use, session.target.stopped_at) > IDLE_STOPPED
 
     # Asking
 
@@ -398,13 +435,23 @@ class Debugger:
                     f"the app crashed with {session.target.fatal} and cannot go on: look around, "
                     "then debug_detach"
                 )
-            session.server.refusal = ""
             await self._whole(session.gdb.run(command))
         result = await self._until_stop(session, timeout)
-        if error := session.gdb.stop.get("error") or session.server.refusal:
-            if result["state"] == "stopped":
-                raise DebugError(error)
+        if result["state"] == "stopped" and (error := self._refused(session)):
+            raise DebugError(error)
         return result
+
+    @staticmethod
+    def _refused(session: Session) -> str:
+        """Why the app is where it was, if the last thing it was asked was to move."""
+        stop = session.gdb.stop
+        if stop.get("signal-name") == NOT_RESUMED:
+            return session.server.refusal
+        error = stop.get("error", "")
+        for (kind, text), (number, _) in session.points.items():
+            if re.search(rf"(break|watch)point {number}\b", error):
+                error += f" ({kind} {text}: remove it to go on)"
+        return error
 
     async def resume(self, timeout: float) -> dict:
         return await self.go("-exec-continue", timeout)
@@ -439,6 +486,9 @@ class Debugger:
             if self.session is not session:
                 return {"state": "ended", "why": self.ended}
             if not session.stopped:
+                target = session.target
+                if not target.running and time.monotonic() - target.stopped_at > GDB_SILENT:
+                    raise DebugError("the app stopped but gdb does not answer: debug_detach")
                 return {"state": "running"}
             return await self._whole(self._describe(session))
 
@@ -473,51 +523,91 @@ class Debugger:
         options = location(place)
         text = place.strip()
 
-        async def insert(session: Session) -> tuple[str, dict]:
+        async def insert(session: Session) -> dict:
+            if ("break", text) in session.points:
+                return {}
             found = (await session.gdb.command(f"-break-insert {options}"))["bkpt"]
-            places = found.get("locations") or [found]
-            return found["number"], {"at": [_place(one) for one in places]}
+            session.points["break", text] = found["number"], 0
+            return {"at": [_place(one) for one in found.get("locations") or [found]]}
 
         return await self._ask(lambda session: self._point(session, "break", text, remove, insert))
 
     async def watch(self, expression: object, thread, frame: int, remove: bool) -> dict:
         text = check_expression(expression)
 
-        async def insert(session: Session) -> tuple[str, dict]:
+        async def insert(session: Session) -> dict:
             # The address is watched, not the expression: gdb would follow every pointer in it
             # with one more register, and check a variable of a function at each return.
             where = self._where(session, thread, frame)
+            value = await self._value(session, where, f"*&({text})")
             address = int(await self._value(session, where, f"(unsigned long)&({text})"))
             size = int(await self._value(session, where, f"sizeof({text})"))
-            if size not in (1, 2, 4, 8) or address % size:
+            if size not in SAME_SIZE or address % size:
                 raise DebugError(
                     f"{text} has {size} bytes at {address:#x}, and only aligned 1, 2, 4 or 8 can "
                     "be watched: pick one field"
                 )
-            gdb = session.gdb
-            variable = await gdb.command(f"-var-create {where} - * {quote(text)}")
-            await gdb.command(f"-var-delete {variable['name']}")
-            watched = quote(f"{{{variable['type']}}} {address:#x}")
-            number = (await gdb.command(f"-break-watch {watched}"))["wpt"]["number"]
-            table = (await gdb.command(f"-break-info {number}"))["BreakpointTable"]["body"]
-            if [row["type"] for row in table] != ["hw watchpoint"]:
-                # It would run the app one instruction at a time.
-                await gdb.command(f"-break-delete {number}")
-                raise DebugError("no debug register left: three watchpoints is the most")
-            return number, {"address": f"{address:#x}", "size": size}
+            if await self._is_bit_field(session, where, text):
+                raise DebugError(f"{text} is a bit-field, and shares its bytes with others")
+            old, before = session.points.get(("watch", text), ("", None))
+            if address != before:
+                if old:  # first, as there may be no register for both
+                    await session.gdb.command(f"-break-delete {old}")
+                    del session.points["watch", text]
+                number = await self._insert_watch(session, where, text, address, size)
+                session.points["watch", text] = number, address
+            return {"address": f"{address:#x}", "size": size, "value": _cut(value)}
 
         return await self._ask(lambda session: self._point(session, "watch", text, remove, insert))
 
+    async def _is_bit_field(self, session: Session, where: str, text: str) -> bool:
+        """gdb gives an address even to these: the one of the whole word."""
+        while text.startswith("(") and text.endswith(")"):
+            text = text[1:-1].strip()
+        if not (match := FIELD.fullmatch(text)):
+            return False
+        with contextlib.suppress(DebugError):
+            plain = await self._value(session, where, text)
+            if not plain.startswith("(") and plain != await self._value(
+                session, where, f"*&({text})"
+            ):
+                return True
+            owner = await session.gdb.console(f"ptype {match[1]}", where)
+            return bool(re.search(rf"\b{match[2]} : [0-9]+;", owner))
+        return False
+
+    async def _insert_watch(
+        self, session: Session, where: str, text: str, address: int, size: int
+    ) -> str:
+        gdb = session.gdb
+        # Through its address, a reference has the type of what it refers to.
+        variable = await gdb.command(f"-var-create {where} - * {quote(f'*&({text})')}")
+        await gdb.command(f"-var-delete {variable['name']}")
+        try:
+            found = await gdb.command(self._watch_command(variable["type"], address))
+        except DebugError:  # a type that has no name to call it by
+            found = await gdb.command(self._watch_command(SAME_SIZE[size], address))
+        number = found["wpt"]["number"]
+        table = (await gdb.command(f"-break-info {number}"))["BreakpointTable"]["body"]
+        if [row["type"] for row in table] != ["hw watchpoint"]:
+            # It would run the app one instruction at a time.
+            await gdb.command(f"-break-delete {number}")
+            raise DebugError("no debug register left: three watchpoints is the most")
+        return number
+
+    @staticmethod
+    def _watch_command(kind: str, address: int) -> str:
+        return f"-break-watch {quote(f'{{{kind}}} {address:#x}')}"
+
     async def _point(self, session: Session, kind: str, text: str, remove: bool, insert) -> dict:
-        known = session.points.get((kind, text))
         found: dict = {}
-        if remove:
-            if known is None:
-                raise DebugError(f"there is no {kind} on {text}")
-            await session.gdb.command(f"-break-delete {known}")
+        if not remove:
+            found = await insert(session)
+        elif known := session.points.get((kind, text)):
+            await session.gdb.command(f"-break-delete {known[0]}")
             del session.points[kind, text]
-        elif known is None:
-            session.points[kind, text], found = await insert(session)
+        else:
+            raise DebugError(f"there is no {kind} on {text}")
         return {**found, "breakpoints": self._points(session)}
 
     @staticmethod
@@ -554,9 +644,12 @@ class Debugger:
             "why": self._why(session),
             "thread": int(thread or gdb.thread),
             "stack": stack,
-            "arguments": {v["name"]: _cut(v["value"]) for v in variables if "arg" in v},
-            "locals": {v["name"]: _cut(v["value"]) for v in variables if "arg" not in v},
+            "arguments": {},
+            "locals": {},
         }
+        for one in variables:  # the innermost first, which is the one the code sees
+            group = found["arguments" if "arg" in one else "locals"]
+            group.setdefault(one["name"], _cut(one["value"]))
         if "return-value" in gdb.stop:
             found["returned"] = _cut(gdb.stop["return-value"])
         return found
@@ -570,13 +663,15 @@ class Debugger:
                 "debug_detach lets the normal crash report appear"
             )
         reason = stop.get("reason", "")
-        named = {number: text for (_, text), number in session.points.items()}
+        named = {number: text for (_, text), (number, _) in session.points.items()}
+        if refused := Debugger._refused(session):
+            return f"it could not go on: {refused}"
         if reason == "breakpoint-hit":
             return f"breakpoint at {named.get(stop.get('bkptno'), '?')}"
         if reason == "watchpoint-trigger":
             old, new = (_cut(stop["value"].get(which, "?"), 80) for which in ("old", "new"))
             return f"{named.get(stop['wpt']['number'], '?')} changed from {old} to {new}"
-        if reason == "signal-received" and stop.get("signal-name") not in (PAUSED, "0"):
+        if reason == "signal-received" and stop.get("signal-name") != PAUSED:
             return (
                 f"signal {stop['signal-name']}. It cannot be passed on: continuing drops it, "
                 "and the app never sees it"
