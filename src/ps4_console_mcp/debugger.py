@@ -46,6 +46,7 @@ FILE_LINE = re.compile(r"([^:]+):([0-9]{1,7})")
 STEPS = {"into": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}
 NO_SESSION = "nothing is being debugged: call debug_attach"
 UNAVAILABLE = "<unavailable>"
+REFERENCE = re.compile(r"@0x[0-9a-f]+")
 LOST_IN_CALL = (
     "not available in this frame: it was in a register that the called function may have reused. "
     'debug_step("out") until this frame is #0 may bring it back'
@@ -558,7 +559,10 @@ class Debugger:
 
         async def look(session: Session) -> dict:
             where = await self._look_at(session, thread, frame)
-            return {"value": _cut(await self._value(session, where, text), MAX_PRINT)}
+            value = await self._value(session, where, text)
+            if REFERENCE.fullmatch(value):  # only says where it points
+                value += f": {await self._value(session, where, f'*&({text})')}"
+            return {"value": _cut(value, MAX_PRINT)}
 
         return await self._ask(look)
 

@@ -179,6 +179,14 @@ async def test_registers_that_a_call_may_have_changed(app, values):
     await server.debug_print("$rdi")
 
 
+async def test_a_reference_is_printed_with_its_value(app, values):
+    await app(program=values).attach()
+    await server.debug_break("through")
+    await server.debug_continue()
+    address, value = (await server.debug_print("reference")).split(": ")
+    assert address.startswith("@0x") and value == await server.debug_print("g_array[1]")
+
+
 async def test_an_inlined_function_shares_the_registers(app, values):
     await app(program=values).attach()
     await server.debug_break(f"values.cpp:{line('inlined', VALUES)}")
