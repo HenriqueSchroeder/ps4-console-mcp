@@ -270,8 +270,7 @@ async def test_unmapped_memory_is_an_error_not_zeros(debug):
 async def test_gdb_sees_the_code_without_our_breakpoints(debug):
     session = await debug()
     output = await session.gdb("x/1bx twice", "break *twice", "continue", "x/1bx twice")
-    # Removed only on detach, so it was in place while gdb read.
-    assert session.fake.log[-3:] == [("continue",), ("breakpoint", 0, None), ("detach",)]
+    assert session.fake.log[-2:] == [("continue",), ("detach",)]  # it was in place all along
     first, second = re.findall(r"<twice>:\s+(0x\w+)", output)
     assert first == second != "0xcc"
 
@@ -374,6 +373,137 @@ async def test_garbage_does_not_break_it(debug):
     writer.close()
 
 
+async def test_an_interrupt_may_race_with_a_stop(debug, monkeypatch):
+    session = await debug()
+    target, client = session.target, session.client
+    await target.add_breakpoint(session.address("twice"))
+    read = client.read
+
+    async def slow_read(*args):
+        await asyncio.sleep(0.1)  # long enough for the breakpoint to be hit
+        return await read(*args)
+
+    for _ in range(3):
+        await target.resume()
+        monkeypatch.setattr(client, "read", slow_read)
+        pause = asyncio.create_task(target.pause())
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(target.wait(), 5)
+        await pause
+        monkeypatch.setattr(client, "read", read)
+        assert target.reason == "swbreak:;" and not target.running
+        assert [address for address, _ in session.fake.breakpoints.values()] == [
+            session.address("twice")
+        ]
+
+
+async def test_an_interrupt_during_resume_is_not_lost(debug):
+    session = await debug()
+    await session.target.add_breakpoint(session.address("crash"))  # never reached
+    resume = asyncio.create_task(session.target.resume())
+    await asyncio.sleep(0)
+    await session.target.pause()
+    await resume
+    await asyncio.wait_for(session.target.wait(), 5)
+    assert session.target.signal == 2
+
+
+async def step_asleep(debug) -> Session:
+    """The main thread is told to step, but it is blocked."""
+    session = await debug(pause_at="tick")
+    target = session.target
+    await target.add_breakpoint(session.address("turn"))
+    await target.resume()
+    await asyncio.wait_for(target.wait(), 5)
+    assert target.thread == session.fake.pid
+    target.breakpoints.clear()
+    await target.resume(target.thread)  # answered by the bridge
+    session.fake.asleep = True
+    await target.resume(target.thread)
+    assert target.running
+    return session
+
+
+async def test_an_interrupt_stops_a_step_that_does_not_end(debug):
+    session = await step_asleep(debug)
+    await session.target.pause()
+    await asyncio.wait_for(session.target.wait(), 3)
+    assert session.target.signal == 2 and session.target.thread != session.fake.pid
+
+
+async def test_detach_in_the_middle_of_a_step_stops_first(debug):
+    session = await step_asleep(debug)
+    await session.server.stop()
+    assert session.fake.log[-2][:2] == ("breakpoint", 29)
+    assert session.fake.log[-1] == ("detach",)
+    await session.assert_free()
+
+
+async def test_a_thread_asleep_in_a_system_call_is_not_stepped(debug):
+    session = await debug()
+    target = session.target
+    (sleeping,) = set(target.threads) - {target.thread}
+    for _ in range(50):
+        rip = (await target.regs(sleeping))["rip"]
+        if await target.read(rip - 2, 2) == b"\x0f\x05":
+            break
+        await target.resume()
+        await target.pause()
+        await target.wait()
+    with pytest.raises(DebugError, match="system call"):
+        await target.resume(sleeping)
+    assert not target.running
+
+
+async def test_the_payload_removes_the_breakpoints_on_detach(debug):
+    """Only then does it rescue the threads that hit one and were not reported yet."""
+    session = await debug()
+    await session.target.add_breakpoint(session.address("twice"))
+    await session.target.resume()
+    await asyncio.wait_for(session.target.wait(), 5)
+    await session.server.stop()
+    assert session.fake.log[-2:] == [("continue",), ("detach",)]
+    await session.assert_free()
+
+
+async def test_two_watchpoints_are_told_apart(debug):
+    session = await debug()
+    turns = session.address("g_counter")
+    await session.target.add_watchpoint(turns, 4)
+    await session.target.add_watchpoint(turns + 8, 8)
+    seen = []
+    for _ in range(6):
+        await session.target.resume()
+        await asyncio.wait_for(session.target.wait(), 5)
+        seen.append(session.target.reason)
+    assert seen == seen[:2] * 3 and seen[0] != seen[1]
+
+
+async def test_threads_that_stop_together(debug):
+    """The one not reported yet has run its int3: gdb must see the breakpoint's address."""
+    session = await debug()
+    target = session.target
+    places = {session.address("twice"), session.address("tick")}
+    for place in places:
+        await target.add_breakpoint(place)
+    together = 0
+    for _ in range(300):
+        await target.resume()
+        await asyncio.wait_for(target.wait(), 5)
+        for thread in set(target.threads) - {target.thread}:
+            real = (await session.client.regs(thread))["rip"]
+            if real - 1 in places:
+                together += 1
+                assert (await target.shown_regs(thread))["rip"] == real - 1
+                with pytest.raises(DebugError, match="waiting"):
+                    await target.resume(thread)
+        if together > 3:
+            break
+    assert together
+    await session.server.stop()
+    await session.assert_free()
+
+
 # The client alone
 
 
@@ -386,6 +516,17 @@ async def test_a_firewall_is_named(program, monkeypatch):
         with pytest.raises(DebugError, match="ufw allow from 127.0.0.1 to any port"):
             await client.attach(fake.pid, 0)
         assert client.lost
+    finally:
+        fake.stop()
+
+
+async def test_a_firewall_that_refuses_is_named_too(program):
+    fake = FakePs4Debug([str(program)]).start()
+    fake.connect_back_refused = True
+    try:
+        client = await Client.connect("127.0.0.1", fake.port)
+        with pytest.raises(DebugError, match="ufw allow from"):
+            await client.attach(fake.pid, 0)
     finally:
         fake.stop()
 

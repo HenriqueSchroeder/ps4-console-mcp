@@ -30,9 +30,13 @@ __attribute__((noinline)) void crash(volatile int* nowhere) {
   *nowhere = 1;  // crash
 }
 
+__attribute__((noinline)) void tick(void) {
+  g_other++;
+}
+
 static void* other(void* unused) {
   for (;;) {
-    g_other++;
+    tick();
     usleep(1000);
   }
   return unused;

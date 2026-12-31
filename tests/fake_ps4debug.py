@@ -54,6 +54,9 @@ class FakePs4Debug:
         self.brand = BRAND
         self.connect_back = True
         self.intruder = False
+        self.connect_back_refused = False
+        self.asleep = False  # a stepped thread that is blocked in a system call
+        self.sticky_dr6 = 0  # what is left of earlier hits: the processor does not clear them
         self.log: list[tuple] = []  # commands that change something, in order
         self.stepping = 0
         self.debugging = False
@@ -109,6 +112,7 @@ class FakePs4Debug:
                     os.waitpid(self.pid, 0)
 
     def _reset(self) -> None:
+        self.pending: list[tuple[int, int]] = []
         self.breakpoints: dict[int, tuple[int, bytes]] = {}
         self.debug_regs = [0] * 8
         self.at_stop: set[int] = set()
@@ -170,10 +174,12 @@ class FakePs4Debug:
                 break
         return events
 
-    def _run_all(self) -> None:
+    def _run_all(self, step: int = 0) -> None:
+        """A thread with an event still to be reported does not run before that."""
         self.stopped = False
-        for thread in list(self.at_stop):
-            self._run(thread)
+        for thread in self.at_stop - dict(self.pending).keys():
+            if not (self.asleep and thread == step):
+                self._run(thread, STEP if thread == step else CONT)
 
     @contextlib.contextmanager
     def _briefly_stopped(self):
@@ -181,11 +187,9 @@ class FakePs4Debug:
         if self.stopped:
             yield
             return
-        self.pending = self._stop_all()
+        self.pending += self._stop_all()
         yield
-        self.stopped = False
-        for thread in [t for t in self.at_stop if t not in dict(self.pending)]:
-            self._run(thread)
+        self._run_all()
 
     def _regs(self, thread: int) -> dict[str, int]:
         raw = (ctypes.c_ulonglong * len(LINUX))()
@@ -223,20 +227,19 @@ class FakePs4Debug:
             return
         if self.stopped:
             return
-        pending = getattr(self, "pending", None) or []
-        self.pending = []
-        event = pending.pop(0) if pending else self._wait()
+        event = self.pending.pop(0) if self.pending else self._wait()
         if self.gone:
             self._hang_up(self.owner)
         if not event:
             return
         thread, number = event
-        others = [event, *pending, *self._stop_all()][1:]
+        self.pending += self._stop_all()
         if number == signal.SIGSTOP:
             return
         regs = self._regs(thread)
         shown = dict(regs)
-        dr6 = ptrace(PEEKUSER, thread, DEBUG_REGS + 6 * 8) & MASK
+        self.sticky_dr6 |= ptrace(PEEKUSER, thread, DEBUG_REGS + 6 * 8) & MASK
+        dr6 = self.sticky_dr6
         for index in range(4):
             if self.debug_regs[index] and self.debug_regs[index] == regs["rip"]:
                 if self.debug_regs[7] >> (16 + 4 * index) & 3 == 0:
@@ -244,17 +247,21 @@ class FakePs4Debug:
                     self._step_alone(thread)
                     self._write_debug_regs(thread, self.debug_regs)
                 break
-        for hit, _ in [event, *others]:
-            state = self._regs(hit)
-            for address, original in list(self.breakpoints.values()):
-                if state["rip"] - 1 == address and number == signal.SIGTRAP:
-                    self._memory(address, data=original)
-                    state["rip"] = address
-                    self._set_regs(hit, state)
-                    self._step_alone(hit)
-                    self._memory(address, data=b"\xcc")
-                    if hit == thread:
-                        shown = state
+        address = regs["rip"] - 1
+        original = dict(self.breakpoints.values()).get(address)
+        if original and number == signal.SIGTRAP:
+            # Threads that hit another breakpoint meanwhile stay one byte past it, to be
+            # reported after the next resume.
+            same = [t for t, _ in self.pending if self._regs(t)["rip"] - 1 == address]
+            self.pending = [event for event in self.pending if event[0] not in same]
+            for hit in [thread, *same]:
+                state = self._regs(hit)
+                self._memory(address, data=original)
+                state["rip"] = address
+                self._set_regs(hit, state)
+                self._step_alone(hit)
+                self._memory(address, data=b"\xcc")
+            shown["rip"] = address
         if self.stepping > 0:
             if thread != self.stepping:
                 self._run_all()  # and the event is lost
@@ -370,9 +377,7 @@ class FakePs4Debug:
                 reply(struct.pack("<I", ERROR))
                 return
             self.log.append(("step", words[0]))
-            self.stopped = False
-            for thread in list(self.at_stop):
-                self._run(thread, STEP if thread == words[0] else CONT)
+            self._run_all(words[0])
             reply(ok)
         else:
             raise AssertionError(f"unexpected command {command:#x}")
@@ -393,6 +398,9 @@ class FakePs4Debug:
     def _attach(self, client: socket.socket, pid: int, address: bytes, port: int) -> None:
         if self.debugging:
             client.sendall(struct.pack("<I", ALREADY))
+            raise HangUp
+        if self.connect_back_refused:
+            client.sendall(struct.pack("<I", ERROR))
             raise HangUp
         if not self.connect_back:
             return  # as behind a firewall that drops the packets

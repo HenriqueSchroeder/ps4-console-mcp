@@ -207,18 +207,21 @@ class Client:
             raise DebugError(f"cannot listen on port {event_port}: {error}") from None
         port = server.sockets[0].getsockname()[1]
         body = struct.pack("<I4sI", pid, socket.inet_aton(local), port)
+        blocked = (
+            f"the console could not connect back to {local}:{port}. If a firewall is on, allow "
+            f"it, for example: sudo ufw allow from {peer} to any port {port} proto tcp"
+        )
         try:
             async with self._exchange(ATTACH, body, CONNECT_BACK_TIMEOUT):
                 status = await self._u32()
                 if status == SUCCESS:
                     self._events = await asyncio.wait_for(arrived, CONNECT_BACK_TIMEOUT)
+                elif status != ALREADY_DEBUG:  # it connects back before touching the app
+                    await asyncio.wait([arrived], timeout=0.2)
         except SessionLost:
             if arrived.done() and not arrived.cancelled():
                 raise
-            raise DebugError(
-                f"the console could not connect back to {local}:{port}. If a firewall is on, "
-                f"allow it, for example: sudo ufw allow from {peer} to any port {port} proto tcp"
-            ) from None
+            raise DebugError(blocked) from None
         finally:
             server.close()
             if not self._events and arrived.done() and not arrived.cancelled():
@@ -227,12 +230,11 @@ class Client:
             self.close()
             if status == ALREADY_DEBUG:
                 raise DebugError("another client is already debugging on this console")
+            if not arrived.done():
+                raise DebugError(blocked)
             raise DebugError(f"the debugger could not attach to process {pid}")
         enable_keepalive(self._events[1].get_extra_info("socket"))
-        # A session cut in the middle of a step leaves the payload dropping the events of every
-        # other thread. Stepping a thread that does not exist is refused, and clears that.
-        async with self._exchange(STEP_THREAD, struct.pack("<I", NO_THREAD)):
-            await self._u32()
+        await self.forget_step()  # of a session cut in the middle of one
 
     async def event(self) -> Event:
         """The next stop. Cancelling loses nothing."""
@@ -275,6 +277,12 @@ class Client:
 
     async def resume(self) -> None:
         await self._call(CONTINUE, struct.pack("<I", 0), "to continue")
+
+    async def forget_step(self) -> None:
+        """During a step the payload drops the events of every other thread. Stepping a thread
+        that does not exist is refused, and ends that."""
+        async with self._exchange(STEP_THREAD, struct.pack("<I", NO_THREAD)):
+            await self._u32()
 
     async def step(self, thread: int) -> None:
         await self._call(STEP_THREAD, struct.pack("<I", thread), "to step")

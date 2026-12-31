@@ -13,6 +13,7 @@ payload does neither, and this module covers the difference:
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable
@@ -27,6 +28,7 @@ from .ps4debug import (
     WRITE,
     Client,
     DebugError,
+    Event,
     Mapping,
     Regs,
     SessionLost,
@@ -44,6 +46,9 @@ PAUSE_SLOT = BREAKPOINTS - 1
 WIDE = "rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip".split()
 NARROW = "eflags cs ss ds es fs gs".split()
 FLOATING = [10] * 8 + [4] * 8 + [16] * 16 + [4]
+
+SYSCALL = b"\x0f\x05"
+STOP_TIMEOUT = 2.0  # for a stop asked for before detaching
 
 PUSH_POP_NOP = {*range(0x50, 0x60), 0x90}
 ONE_BYTE = PUSH_POP_NOP | {
@@ -84,6 +89,8 @@ class Target:
         self._hardware_threads: set[int] = set()
         self._pausing: int | None = None
         self._stepping = False
+        # An interrupt arrives at any time, also halfway through a stop or a resume.
+        self._changing = asyncio.Lock()
         self._before: Regs | None = None  # of `thread`, before the instruction already run
         self._regs: dict[int, Regs] = {}
         self._maps: list[Mapping] | None = None
@@ -93,8 +100,14 @@ class Target:
 
     async def pause(self) -> None:
         """Asks for a stop; `wait` brings it, unless the app never gets to `pause_at`."""
-        if not self.running or self._pausing is not None:
-            return
+        async with self._changing:
+            if self.running and self._pausing is None:
+                await self._start_pausing()
+
+    async def _start_pausing(self) -> None:
+        if self._stepping:  # and maybe blocked: the payload would drop the stop of any other
+            await self.client.forget_step()
+            self._stepping = False
         address = self.pause_at
         for _ in range(16):
             if (byte := (await self._raw(address, 1))[0]) not in PUSH_POP_NOP:
@@ -111,6 +124,10 @@ class Target:
 
     async def wait(self) -> None:
         event = await self.client.event()
+        async with self._changing:
+            await self._stopped(event)
+
+    async def _stopped(self, event: Event) -> None:
         self.running = False
         self.thread, self.signal = event.thread, event.signal
         self.fatal = FATAL.get(event.signal)
@@ -137,10 +154,14 @@ class Target:
             return "pause" if address == self._pausing else ""
         if self._stepping:  # DR6 may still have the bits of an earlier hit
             return await self._changed()
-        for slot, (watched, kind, _) in self._hardware.items():
-            if kind == WRITE and dr6 >> slot & 1:
-                return f"watch:{watched:x};"
-        return ""
+        hits = [
+            f"watch:{watched:x};"
+            for slot, (watched, kind, _) in self._hardware.items()
+            if kind == WRITE and dr6 >> slot & 1
+        ]
+        if len(hits) > 1:
+            return await self._changed() or hits[0]
+        return hits[0] if hits else ""
 
     async def _changed(self) -> str:
         for (address, size), before in self._watched.items():
@@ -166,7 +187,15 @@ class Target:
     async def shown_regs(self, thread: int) -> Regs:
         if thread == self.thread and self._before:
             return self._before
-        return await self.regs(thread)
+        regs = await self.regs(thread)
+        if self._waiting(thread, regs):
+            return {**regs, "rip": regs["rip"] - 1}
+        return regs
+
+    def _waiting(self, thread: int, regs: Regs) -> bool:
+        """It hit a breakpoint too, and will be reported after the next resume. Until then it
+        is one byte past it, in the middle of the real instruction."""
+        return thread != self.thread and regs["rip"] - 1 in self._software
 
     async def read(self, address: int, size: int) -> bytes:
         """What is mapped from `address` on, at most `size` bytes, without our breakpoints."""
@@ -251,6 +280,10 @@ class Target:
 
     async def resume(self, step: int | None = None) -> None:
         """Runs the app, or one instruction of thread `step`; the others run meanwhile."""
+        async with self._changing:
+            await self._resume(step)
+
+    async def _resume(self, step: int | None) -> None:
         if self.fatal:
             raise DebugError(f"{self.fatal} cannot be passed on to the app: only detach is left")
         if step is not None and step not in self.threads:
@@ -261,6 +294,8 @@ class Target:
             # The payload hides a watched write made by the instruction it ran by itself.
             self._before, self.signal, self.reason = None, SIGTRAP, await self._changed()
             return
+        if step is not None and step != self.thread:
+            await self._check_step(step)
         await self._apply()
         self._stepping = step is not None
         self._before = None
@@ -271,11 +306,23 @@ class Target:
         else:
             await self.client.step(step)
 
+    async def _check_step(self, thread: int) -> None:
+        regs = await self.regs(thread)
+        if self._waiting(thread, regs):
+            raise DebugError("this thread is waiting for its own breakpoint to be reported")
+        # The step would only end with the call, which may be never.
+        if await self.read(regs["rip"] - 2, 2) == SYSCALL:
+            raise DebugError("this thread is in a system call")
+
     async def detach(self) -> None:
-        """Leaves the app running as if nothing had been there."""
-        if not self.running:
-            self.breakpoints, self.watchpoints = set(), set()
-            await self._apply()
+        """Leaves the app running as if nothing had been there. The payload removes what is in
+        place: it also rescues the threads that hit a breakpoint and were not reported yet."""
+        if self.running and self._stepping:
+            # Let go in the middle of a step, the app could die of the trap at its end.
+            with contextlib.suppress(DebugError, TimeoutError):
+                async with asyncio.timeout(STOP_TIMEOUT):
+                    await self.pause()
+                    await self.wait()
         await self.client.detach()
 
     async def exited(self) -> bool:
